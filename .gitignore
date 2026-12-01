@@ -1,0 +1,14 @@
+node_modules
+dist
+dev-dist
+*.local
+.env
+.env.*
+!.env.example
+functions/lib
+functions/node_modules
+functions/.secret.local
+.firebase
+.emulator-data
+*-debug.log
+.DS_Store

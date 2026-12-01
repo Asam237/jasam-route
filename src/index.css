@@ -1,0 +1,41 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: light;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html {
+    @apply bg-ink-50 text-ink-900 antialiased;
+    text-size-adjust: 100%;
+  }
+  body {
+    @apply min-h-dvh bg-ink-50 font-sans;
+    overscroll-behavior-y: none;
+  }
+  input[type="search"]::-webkit-search-cancel-button {
+    display: none;
+  }
+  ::selection {
+    @apply bg-brand-200 text-ink-900;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Leaflet : on évite d'importer tout le CSS dans le bundle principal */
+.leaflet-container {
+  font: inherit;
+  border-radius: 1rem;
+}

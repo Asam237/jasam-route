@@ -1,0 +1,132 @@
+rules_version = '2';
+
+// JASAM-ROUTE — règles d'accès Firestore.
+// Les rôles viennent des custom claims Firebase Auth (posés uniquement par les Cloud Functions).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function claimRole() { return signedIn() ? request.auth.token.get('role', 'driver') : ''; }
+    function isAdmin() { return claimRole() == 'admin'; }
+    function isLawyer() { return claimRole() == 'lawyer'; }
+    function changedKeys() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function str(v, max) { return v is string && v.size() <= max; }
+    function optStr(data, key, max) { return !(key in data) || str(data[key], max); }
+
+    // ---------- Profils ----------
+    function validUser(d) {
+      return d.keys().hasOnly(['nom', 'telephone', 'plaque', 'ville', 'consentAt', 'updatedAt', 'role', 'claimsUpdatedAt'])
+        && optStr(d, 'nom', 80) && optStr(d, 'telephone', 20) && optStr(d, 'plaque', 16) && optStr(d, 'ville', 40);
+    }
+
+    match /users/{userId} {
+      allow read: if signedIn() && (uid() == userId || isAdmin());
+      allow create: if signedIn() && uid() == userId
+        && validUser(request.resource.data)
+        && !('role' in request.resource.data) && !('claimsUpdatedAt' in request.resource.data);
+      allow update: if signedIn() && uid() == userId
+        && validUser(request.resource.data)
+        && !changedKeys().hasAny(['role', 'claimsUpdatedAt']);
+      allow delete: if signedIn() && uid() == userId;
+    }
+
+    // ---------- Avocats ----------
+    function validLawyer(d) {
+      return d.keys().hasOnly(['nom', 'telephone', 'ville', 'barreau', 'verifie', 'disponible', 'createdAt',
+                               'telegramLinkCode', 'telegramChatId', 'telegramLinkedAt', 'verifiedAt'])
+        && str(d.nom, 80) && str(d.telephone, 20) && str(d.ville, 40) && str(d.barreau, 60)
+        && d.verifie is bool && d.disponible is bool;
+    }
+
+    match /lawyers/{lawyerId} {
+      allow read: if signedIn() && (uid() == lawyerId || isAdmin());
+      allow create: if signedIn() && uid() == lawyerId
+        && validLawyer(request.resource.data)
+        && request.resource.data.verifie == false
+        && request.resource.data.disponible == false
+        && request.resource.data.createdAt == request.time
+        && !('telegramChatId' in request.resource.data);
+      allow update: if signedIn() && uid() == lawyerId
+        && validLawyer(request.resource.data)
+        && changedKeys().hasOnly(['nom', 'telephone', 'ville', 'barreau', 'disponible', 'telegramLinkCode'])
+        && (request.resource.data.disponible == false || resource.data.verifie == true);
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- Infractions (lecture publique) ----------
+    match /infractions/{slug} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /meta/{docId} {
+      allow read: if true;
+      allow write: if false; // écrit par les Cloud Functions
+    }
+
+    // ---------- SOS ----------
+    function sosKeys() {
+      return ['driverId', 'driverNom', 'driverTelephone', 'plaque', 'ville', 'authority', 'status', 'lawyerId',
+              'lawyerNom', 'lawyerTelephone', 'position', 'positionAccuracy', 'createdAt', 'clientCreatedAt',
+              'notifiedAt', 'notifiedCount', 'takenAt', 'openedAt', 'closedAt', 'liveEndedAt', 'notes'];
+    }
+
+    match /sos_alerts/{sosId} {
+      allow read: if signedIn() && (
+        resource.data.driverId == uid()
+        || isAdmin()
+        || (isLawyer() && (resource.data.lawyerId == uid() || resource.data.status == 'open'))
+      );
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(sosKeys())
+        && request.resource.data.driverId == uid()
+        && request.resource.data.status == 'open'
+        && request.resource.data.lawyerId == null
+        && request.resource.data.createdAt == request.time
+        && str(request.resource.data.ville, 40)
+        && optStr(request.resource.data, 'driverNom', 80)
+        && optStr(request.resource.data, 'driverTelephone', 20)
+        && optStr(request.resource.data, 'plaque', 16);
+
+      // Le conducteur complète le GPS, signale la fin de l'envoi en direct, ou clôt son SOS.
+      allow update: if signedIn() && resource.data.driverId == uid()
+        && changedKeys().hasOnly(['position', 'positionAccuracy', 'liveEndedAt', 'status', 'closedAt'])
+        && (request.resource.data.status == resource.data.status || request.resource.data.status == 'closed');
+
+      // Un avocat prend un SOS libre (le premier qui écrit gagne : transaction côté client).
+      allow update: if isLawyer()
+        && resource.data.status == 'open' && resource.data.lawyerId == null
+        && request.resource.data.status == 'taken'
+        && request.resource.data.lawyerId == uid()
+        && request.resource.data.takenAt == request.time
+        && changedKeys().hasOnly(['status', 'lawyerId', 'lawyerNom', 'lawyerTelephone', 'takenAt']);
+
+      // L'avocat assigné suit le dossier.
+      allow update: if isLawyer() && resource.data.lawyerId == uid()
+        && changedKeys().hasOnly(['openedAt', 'status', 'closedAt', 'notes'])
+        && request.resource.data.status in ['taken', 'closed']
+        && optStr(request.resource.data, 'notes', 4000);
+
+      allow update: if isAdmin();
+      allow delete: if false;
+
+      // Segments audio : ajout seulement, jamais modifiés ni supprimés.
+      match /chunks/{chunkId} {
+        function parent() { return get(/databases/$(database)/documents/sos_alerts/$(sosId)).data; }
+
+        allow read: if signedIn() && (parent().driverId == uid() || parent().lawyerId == uid() || isAdmin());
+        allow create: if signedIn() && parent().driverId == uid()
+          && request.resource.data.keys().hasOnly(['seq', 'storagePath', 'sha256', 'prevSha256', 'recordedAt',
+                                                   'uploadedAt', 'size', 'mimeType', 'durationMs'])
+          && request.resource.data.seq is int
+          && request.resource.data.storagePath.matches('audio/' + sosId + '/[0-9]+\\.[a-z0-9]+')
+          && request.resource.data.sha256.matches('[0-9a-f]{64}')
+          && (request.resource.data.prevSha256 == null || request.resource.data.prevSha256.matches('[0-9a-f]{64}'))
+          && request.resource.data.uploadedAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+  }
+}

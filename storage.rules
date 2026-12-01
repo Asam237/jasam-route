@@ -1,0 +1,33 @@
+rules_version = '2';
+
+// JASAM-ROUTE — règles d'accès Cloud Storage.
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // Base d'infractions publiée par l'admin (écrite par la Cloud Function publishInfractions).
+    match /public/{file} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // Audio des SOS : privé, ajout seulement.
+    match /audio/{sosId}/{file} {
+      function sos() {
+        return firestore.get(/databases/(default)/documents/sos_alerts/$(sosId)).data;
+      }
+
+      allow create: if request.auth != null
+        && sos().driverId == request.auth.uid
+        && request.resource.size < 3 * 1024 * 1024
+        && request.resource.contentType.matches('audio/.*');
+
+      allow get: if request.auth != null && (
+        sos().driverId == request.auth.uid
+        || sos().lawyerId == request.auth.uid
+        || request.auth.token.get('role', '') == 'admin'
+      );
+
+      allow list, update, delete: if false;
+    }
+  }
+}
