@@ -1,10 +1,11 @@
-import { createStore, del, entries, get, set, update } from "idb-keyval";
+import { createStore, del, entries, get, set } from "idb-keyval";
 import { sha256Hex } from "./hash";
 import { extensionFor, type Segment } from "./recorder";
 import type { AuthorityKey } from "@/legal/authorities";
+import type { PositionStatus } from "@/sos/sosState";
 
 /**
- * File d'envoi persistante (IndexedDB).
+ * File d'envoi persistante (IndexedDB, avec repli en mémoire si le stockage manque ou échoue).
  * Un segment n'est supprimé du téléphone qu'APRÈS confirmation de l'envoi (fichier + document Firestore).
  */
 
@@ -23,6 +24,12 @@ export interface PendingSos {
   liveEndSynced: boolean;
   nextSeq: number;
   lastHash: string | null;
+  // Champs ajoutés : facultatifs, une file écrite par l'ancienne version reste lisible.
+  controlId?: string;
+  lastSrcIdx?: number;
+  positionStatus?: PositionStatus;
+  /** Horloge du téléphone au moment de l'acquittement du SOS. */
+  confirmedAt?: number;
 }
 
 export interface PendingChunk {
@@ -35,11 +42,106 @@ export interface PendingChunk {
   durationMs: number;
   mimeType: string;
   uploaded: boolean;
+  /** Numéro du segment dans le contrôle : empêche de le mettre deux fois en file. */
+  srcIdx?: number;
 }
 
+export type QueueSegment = Segment & { idx?: number };
+
+// ---------- Stockage ----------
+const IDB_TIMEOUT_MS = 5_000;
+/** Après un blocage, les opérations suivantes sont tentées mais presque plus attendues. */
+const IDB_STUCK_TIMEOUT_MS = 100;
+
 const hasIdb = typeof indexedDB !== "undefined";
-const sosStore = hasIdb ? createStore("jasam-queue-sos", "sos") : undefined;
-const chunkStore = hasIdb ? createStore("jasam-queue-chunks", "chunks") : undefined;
+let stuck = false;
+
+function bounded<T>(op: () => Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(
+      () => {
+        stuck = true;
+        reject(new Error("IndexedDB ne répond pas"));
+      },
+      stuck ? IDB_STUCK_TIMEOUT_MS : IDB_TIMEOUT_MS,
+    );
+    op().then(
+      (v) => ((stuck = false), clearTimeout(t), resolve(v)),
+      (e) => (clearTimeout(t), reject(e)),
+    );
+  });
+}
+
+const warn = (err: unknown) => console.warn("[JASAM] stockage de la file", err);
+
+/** Table clé/valeur qui ne lève jamais : ce qu'IndexedDB refuse reste en mémoire. */
+function table<T>(dbName: string, storeName: string) {
+  const store = hasIdb ? createStore(dbName, storeName) : undefined;
+  /** Copie de ce que ce processus a écrit : sert si la relecture échoue. */
+  const cache = new Map<string, T>();
+  /** Écritures qu'IndexedDB n'a pas prises (null : suppression). Prioritaires sur IndexedDB. */
+  const unsaved = new Map<string, T | null>();
+
+  return {
+    async get(key: string): Promise<T | undefined> {
+      if (unsaved.has(key)) return unsaved.get(key) ?? undefined;
+      if (!store) return undefined;
+      try {
+        return await bounded(() => get<T>(key, store));
+      } catch (err) {
+        warn(err);
+        return cache.get(key);
+      }
+    },
+    async set(key: string, value: T) {
+      cache.set(key, value);
+      try {
+        if (!store) throw new Error("IndexedDB absent");
+        await bounded(() => set(key, value, store));
+        unsaved.delete(key);
+      } catch (err) {
+        if (store) warn(err);
+        unsaved.set(key, value);
+      }
+    },
+    async del(key: string) {
+      cache.delete(key);
+      if (!store) return void unsaved.delete(key);
+      try {
+        await bounded(() => del(key, store));
+        unsaved.delete(key);
+      } catch (err) {
+        warn(err);
+        unsaved.set(key, null);
+      }
+    },
+    async entries(): Promise<[string, T][]> {
+      let stored: [string, T][] = [];
+      if (store) {
+        try {
+          stored = await bounded(() => entries<string, T>(store));
+        } catch (err) {
+          warn(err);
+          stored = [...cache];
+        }
+      }
+      const all = new Map(stored);
+      for (const [k, v] of unsaved) {
+        if (v === null) all.delete(k);
+        else all.set(k, v);
+      }
+      return [...all];
+    },
+  };
+}
+
+const sosTable = table<PendingSos>("jasam-queue-sos", "sos");
+const chunkTable = table<PendingChunk>("jasam-queue-chunks", "chunks");
+
+/** Une ancienne version pouvait laisser des entrées vides : elles ne sont pas des SOS. */
+const isSos = (v: unknown): v is PendingSos => typeof (v as PendingSos | undefined)?.sosId === "string";
+const isChunk = (v: unknown): v is PendingChunk =>
+  typeof (v as PendingChunk | undefined)?.sosId === "string" && typeof (v as PendingChunk).seq === "number";
 
 const chunkKey = (sosId: string, seq: number) => `${sosId}:${String(seq).padStart(5, "0")}`;
 export const chunkDocId = (seq: number) => String(seq).padStart(5, "0");
@@ -52,20 +154,58 @@ export function onQueueChange(l: () => void) {
   listeners.add(l);
   return () => listeners.delete(l);
 }
-const emit = () => listeners.forEach((l) => l());
+const emit = () =>
+  listeners.forEach((l) => {
+    try {
+      l();
+    } catch (err) {
+      console.error("[JASAM] écoute de la file", err);
+    }
+  });
 
-// ---------- Écriture (sérialisée pour garantir l'ordre de la chaîne de hash) ----------
-let chain: Promise<unknown> = Promise.resolve();
-function serial<T>(fn: () => Promise<T>): Promise<T> {
-  const p = chain.then(fn, fn);
-  chain = p.catch(() => undefined);
-  return p;
+// ---------- Écritures sérialisées ----------
+function keyedLock() {
+  const chains = new Map<string, Promise<unknown>>();
+  return <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = chains.get(key) ?? Promise.resolve();
+    const p = prev.then(fn, fn);
+    chains.set(
+      key,
+      p.catch(() => undefined),
+    );
+    return p;
+  };
+}
+/** Lecture puis écriture d'un SOS : toujours brève, pour ne jamais faire attendre la position ou la fin. */
+const recordLock = keyedLock();
+/** Ordre des segments (chaîne de hash). Le hachage, lui, ne bloque pas `recordLock`. */
+const audioLock = keyedLock();
+
+/** Ajouts de segments en cours, par SOS : un SOS n'est pas retiré tant qu'il en reste. */
+const appending = new Map<string, number>();
+export const isAppending = (sosId: string) => (appending.get(sosId) ?? 0) > 0;
+
+/** Positions demandées par ce processus. Après un rechargement, plus aucune réponse n'arrivera. */
+const awaitingPosition = new Set<string>();
+
+async function readSos(sosId: string): Promise<PendingSos | undefined> {
+  const s = await sosTable.get(sosId);
+  return isSos(s) ? s : undefined;
+}
+
+/** Ne recrée jamais un SOS absent. */
+function updateSos(sosId: string, change: (s: PendingSos) => PendingSos) {
+  return recordLock(sosId, async () => {
+    const s = await readSos(sosId);
+    if (s) await sosTable.set(sosId, change(s));
+  }).then(emit);
 }
 
 export function createPendingSos(
   data: Omit<PendingSos, "synced" | "positionSynced" | "liveEnded" | "liveEndSynced" | "nextSeq" | "lastHash">,
 ) {
-  return serial(async () => {
+  if (data.positionStatus === "pending") awaitingPosition.add(data.sosId);
+  return recordLock(data.sosId, async () => {
     const sos: PendingSos = {
       ...data,
       synced: false,
@@ -75,92 +215,192 @@ export function createPendingSos(
       nextSeq: 0,
       lastHash: null,
     };
-    await set(sos.sosId, sos, sosStore);
+    await sosTable.set(sos.sosId, sos);
     emit();
     return sos;
   });
 }
 
-export function enqueueSegments(sosId: string, segments: Segment[]) {
-  return serial(async () => {
-    const sos = await get<PendingSos>(sosId, sosStore);
-    if (!sos) throw new Error("SOS inconnu dans la file locale");
-    let { nextSeq, lastHash } = sos;
+const after = (s: PendingSos, c: PendingChunk): PendingSos => ({
+  ...s,
+  nextSeq: c.seq + 1,
+  lastHash: c.sha256,
+  ...(c.srcIdx === undefined ? {} : { lastSrcIdx: c.srcIdx }),
+});
+
+/** Réaligne la chaîne sur les segments écrits avant un arrêt brutal de l'application. */
+async function realign(sos: PendingSos): Promise<PendingSos> {
+  let s = sos;
+  for (;;) {
+    const c = await chunkTable.get(chunkKey(s.sosId, s.nextSeq));
+    if (!isChunk(c)) return s;
+    s = after(s, c);
+  }
+}
+
+async function hashTwice(blob: Blob): Promise<string> {
+  try {
+    return await sha256Hex(blob);
+  } catch {
+    return sha256Hex(blob);
+  }
+}
+
+export function enqueueSegments(sosId: string, segments: QueueSegment[]) {
+  appending.set(sosId, (appending.get(sosId) ?? 0) + 1);
+  return audioLock(sosId, async () => {
+    if (!(await readSos(sosId))) throw new Error("SOS inconnu dans la file locale");
+    let failure: unknown;
     for (const seg of segments) {
-      const sha256 = await sha256Hex(seg.blob);
-      const chunk: PendingChunk = {
-        sosId,
-        seq: nextSeq,
-        blob: seg.blob,
-        sha256,
-        prevSha256: lastHash,
-        recordedAt: seg.startedAt,
-        durationMs: seg.durationMs,
-        mimeType: seg.mimeType,
-        uploaded: false,
-      };
-      await set(chunkKey(sosId, nextSeq), chunk, chunkStore);
-      lastHash = sha256;
-      nextSeq += 1;
+      let sha256: string;
+      try {
+        sha256 = await hashTwice(seg.blob);
+      } catch (err) {
+        failure = err; // un segment illisible n'empêche pas les suivants
+        continue;
+      }
+      await recordLock(sosId, async () => {
+        const stored = await readSos(sosId);
+        if (!stored) throw new Error("SOS inconnu dans la file locale");
+        const sos = await realign(stored);
+        if (seg.idx !== undefined && sos.lastSrcIdx !== undefined && seg.idx <= sos.lastSrcIdx) return;
+        const chunk: PendingChunk = {
+          sosId,
+          seq: sos.nextSeq,
+          blob: seg.blob,
+          sha256,
+          prevSha256: sos.lastHash,
+          recordedAt: seg.startedAt,
+          durationMs: seg.durationMs,
+          mimeType: seg.mimeType,
+          uploaded: false,
+          ...(seg.idx === undefined ? {} : { srcIdx: seg.idx }),
+        };
+        await chunkTable.set(chunkKey(sosId, chunk.seq), chunk);
+        // L'état de la chaîne suit chaque segment, pas la série entière.
+        await sosTable.set(sosId, after(sos, chunk));
+      });
+      emit();
     }
-    await update<PendingSos>(sosId, (s) => (s ? { ...s, nextSeq, lastHash } : s!), sosStore);
-    emit();
-  });
+    if (failure) throw failure;
+  }).finally(() => appending.set(sosId, (appending.get(sosId) ?? 1) - 1));
 }
 
 export function setPendingPosition(sosId: string, position: PendingSos["position"]) {
-  return serial(async () => {
-    await update<PendingSos>(sosId, (s) => (s ? { ...s, position, positionSynced: false } : s!), sosStore);
-    emit();
-  });
+  awaitingPosition.delete(sosId);
+  return updateSos(sosId, (s) => ({ ...s, position, positionSynced: false, positionStatus: "attached" }));
+}
+
+/** GPS refusé ou indisponible. */
+export function setPositionStatus(sosId: string, positionStatus: "denied" | "unavailable") {
+  awaitingPosition.delete(sosId);
+  return updateSos(sosId, (s) => (s.position ? s : { ...s, positionStatus }));
 }
 
 export function markLiveEnded(sosId: string) {
-  return serial(async () => {
-    await update<PendingSos>(sosId, (s) => (s ? { ...s, liveEnded: true } : s!), sosStore);
-    emit();
-  });
+  return updateSos(sosId, (s) => ({ ...s, liveEnded: true }));
+}
+
+// ---------- Acquittements du serveur ----------
+type Position = PendingSos["position"];
+const samePosition = (a: Position, b: Position) =>
+  !!a && !!b && a.lat === b.lat && a.lng === b.lng && a.accuracy === b.accuracy;
+
+/** Le document du SOS est sur le serveur ; `onServer` est la position qu'il contient. */
+export function confirmSos(sosId: string, onServer: Position) {
+  return updateSos(sosId, (s) => ({
+    ...s,
+    synced: true,
+    confirmedAt: s.confirmedAt ?? Date.now(),
+    positionSynced: samePosition(s.position, onServer),
+  }));
+}
+
+export function confirmPosition(sosId: string, sent: Position) {
+  return updateSos(sosId, (s) => ({ ...s, positionSynced: samePosition(s.position, sent) }));
 }
 
 // ---------- Lecture ----------
 export function getPendingSos(sosId: string): Promise<PendingSos | undefined> {
-  return get<PendingSos>(sosId, sosStore);
+  return readSos(sosId);
 }
 
 export async function listPendingSos(): Promise<PendingSos[]> {
-  if (!sosStore) return [];
-  return (await entries<string, PendingSos>(sosStore)).map(([, v]) => v);
+  const found: PendingSos[] = [];
+  for (const [key, value] of await sosTable.entries()) {
+    if (isSos(value)) found.push(value);
+    else
+      await recordLock(key, async () => {
+        if (!(await readSos(key))) await sosTable.del(key);
+      });
+  }
+  return found;
 }
 
 export async function listPendingChunks(sosId?: string): Promise<PendingChunk[]> {
-  if (!chunkStore) return [];
-  const all = (await entries<string, PendingChunk>(chunkStore)).map(([, v]) => v);
+  const all = (await chunkTable.entries()).map(([, v]) => v).filter(isChunk);
   return all.filter((c) => !sosId || c.sosId === sosId).sort((a, b) => a.seq - b.seq);
 }
 
-export async function queueStatus(sosId: string) {
-  const [sos, chunks] = await Promise.all([get<PendingSos>(sosId, sosStore), listPendingChunks(sosId)]);
+export interface QueueStatus {
+  known: boolean;
+  synced: boolean;
+  total: number;
+  pending: number;
+  ville?: string;
+  positionStatus?: PositionStatus;
+  positionSynced?: boolean;
+  confirmedAt?: number;
+}
+
+export async function queueStatus(sosId: string): Promise<QueueStatus> {
+  const [sos, chunks] = await Promise.all([readSos(sosId), listPendingChunks(sosId)]);
+  if (!sos) return { known: false, synced: false, total: 0, pending: chunks.length };
+  let positionStatus = sos.positionStatus ?? (sos.position ? "attached" : undefined);
+  if (positionStatus === "pending" && !awaitingPosition.has(sosId)) positionStatus = "unavailable";
   return {
-    known: !!sos,
-    synced: sos?.synced ?? true,
-    total: sos?.nextSeq ?? 0,
+    known: true,
+    synced: sos.synced,
+    total: Math.max(sos.nextSeq, ...chunks.map((c) => c.seq + 1)),
     pending: chunks.length,
+    ville: sos.ville,
+    positionStatus,
+    positionSynced: sos.synced && !!sos.position && sos.positionSynced,
+    confirmedAt: sos.confirmedAt,
   };
 }
 
 // ---------- Suppression après confirmation ----------
-export async function markChunkUploaded(c: PendingChunk) {
-  await set(chunkKey(c.sosId, c.seq), { ...c, uploaded: true }, chunkStore);
+export function markChunkUploaded(c: PendingChunk) {
+  return recordLock(c.sosId, () => chunkTable.set(chunkKey(c.sosId, c.seq), { ...c, uploaded: true }));
 }
 export async function removeChunk(c: PendingChunk) {
-  await del(chunkKey(c.sosId, c.seq), chunkStore);
+  await recordLock(c.sosId, async () => {
+    // Segment écrit juste avant un arrêt brutal : son numéro ne doit pas resservir après sa suppression.
+    const s = await readSos(c.sosId);
+    if (s && s.nextSeq <= c.seq) await sosTable.set(c.sosId, after(s, c));
+    await chunkTable.del(chunkKey(c.sosId, c.seq));
+  });
   emit();
 }
-export async function patchSos(sosId: string, patch: Partial<PendingSos>) {
-  await serial(() => update<PendingSos>(sosId, (s) => (s ? { ...s, ...patch } : s!), sosStore));
-  emit();
+export function patchSos(sosId: string, patch: Partial<PendingSos>) {
+  return updateSos(sosId, (s) => ({ ...s, ...patch }));
 }
 export async function removeSos(sosId: string) {
-  await serial(() => del(sosId, sosStore));
+  awaitingPosition.delete(sosId);
+  await recordLock(sosId, () => sosTable.del(sosId));
   emit();
+}
+
+/** Retire le SOS seulement si tout ce qui le concerne est acquitté. */
+export async function removeSosIfDone(sosId: string) {
+  const removed = await recordLock(sosId, async () => {
+    const s = await readSos(sosId);
+    if (!s || !s.synced || !s.liveEnded || !s.liveEndSynced) return false;
+    if ((s.position && !s.positionSynced) || awaitingPosition.has(sosId) || isAppending(sosId)) return false;
+    if ((await listPendingChunks(sosId)).length > 0) return false;
+    await sosTable.del(sosId);
+    return true;
+  });
+  if (removed) emit();
 }

@@ -17,15 +17,22 @@ export function UpdatePrompt() {
 
   if (!needRefresh || v.phase !== "idle") return null;
   return (
-    <div className="fixed inset-x-3 bottom-[calc(84px+env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-md animate-fade-up items-center gap-3 rounded-2xl bg-ink-900 p-3 pl-4 text-white shadow-lift md:bottom-6">
-      <RefreshCw className="h-5 w-5 shrink-0 text-brand-400" />
-      <p className="flex-1 text-sm font-medium">Une nouvelle version est disponible.</p>
-      <Button size="sm" variant="ghost" className="text-white/70 hover:bg-white/10" onClick={() => setNeedRefresh(false)}>
-        Plus tard
-      </Button>
-      <Button size="sm" variant="brand" onClick={() => void updateServiceWorker(true)}>
-        Mettre à jour
-      </Button>
+    <div
+      role="status"
+      className="fixed inset-x-3 bottom-[calc(84px+env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-md animate-fade-up flex-col gap-2 rounded-2xl bg-ink-900 p-3 pl-4 text-white shadow-lift sm:flex-row sm:items-center sm:gap-3 md:bottom-6"
+    >
+      <div className="flex flex-1 items-center gap-3">
+        <RefreshCw className="h-5 w-5 shrink-0 text-brand-400" aria-hidden />
+        <p className="text-sm font-medium">Une nouvelle version est disponible.</p>
+      </div>
+      <div className="flex justify-end gap-2">
+        <Button dark variant="ghost" className="text-white/70 hover:bg-white/10" onClick={() => setNeedRefresh(false)}>
+          Plus tard
+        </Button>
+        <Button dark variant="brand" onClick={() => void updateServiceWorker(true)}>
+          Mettre à jour
+        </Button>
+      </div>
     </div>
   );
 }

@@ -3,6 +3,7 @@ import { firebaseConfigured } from "./config";
 import type { Role, UserProfile } from "./types";
 import type { SessionUser } from "./session";
 import { reportError } from "./errors";
+import { bindDriverInfo, cacheProfile, forgetAccountCopy, subscribeDriverInfo } from "./driverInfo";
 
 type SessionModule = typeof import("./session");
 
@@ -30,6 +31,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const lastClaimsAt = useRef<number | null>(null);
   const roleRef = useRef(role);
   roleRef.current = role;
+  const lastUid = useRef<string | null>(null);
 
   useEffect(() => {
     if (!firebaseConfigured) return;
@@ -64,15 +66,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // Profil Firestore + rafraîchissement des droits quand un admin change le rôle.
   useEffect(() => {
+    // Jamais le profil d'un compte précédent sous le compte courant.
+    setProfile(null);
     if (!user) {
-      setProfile(null);
+      // Ne vaut pas au démarrage : seulement après un compte connecté dans cette session.
+      if (lastUid.current) forgetAccountCopy(lastUid.current);
+      lastUid.current = null;
       return;
     }
+    const uid = user.uid;
+    lastUid.current = uid;
+    bindDriverInfo(uid);
+
     let unsub: (() => void) | undefined;
+    let unsubInfo: (() => void) | undefined;
+    let cancelled = false;
+    let latest: UserProfile | null = null;
+    const sync = () =>
+      void import("./db")
+        .then((db) => (cancelled ? undefined : db.syncDriverInfo(uid, latest)))
+        .catch((e) => reportError(e, "sync driver info"));
+
     lastClaimsAt.current = null;
     loadSession().then((s) => {
-      unsub = s.watchProfile(user.uid, (p) => {
+      if (cancelled) return;
+      unsubInfo = subscribeDriverInfo(() => {
+        bindDriverInfo(uid);
+        if (latest) sync();
+      });
+      unsub = s.watchProfile(uid, (p) => {
+        latest = p;
         setProfile(p);
+        cacheProfile(uid, p);
+        if (p) sync();
         // `role` et `claimsUpdatedAt` sont recopiés dans le profil par la Cloud Function setUserRole.
         const at = p?.claimsUpdatedAt?.toMillis() ?? 0;
         const mismatch = (p?.role ?? "driver") !== roleRef.current;
@@ -82,7 +108,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         lastClaimsAt.current = at;
       });
     });
-    return () => unsub?.();
+    return () => {
+      cancelled = true;
+      unsub?.();
+      unsubInfo?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.uid]);
 

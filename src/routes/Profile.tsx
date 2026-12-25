@@ -1,11 +1,13 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { BadgeCheck, Clock, LogOut, Mail, Mic, Scale, Send, Smartphone, Trash2, UserRound, ServerOff, ShieldCheck } from "lucide-react";
+import { resolveDriverInfo, saveDriverInfo, useDriverInfo, villeAConfirmer } from "@/lib/driverInfo";
+import { PHONE_ERROR, VILLE_A_CONFIRMER, VilleSelect } from "@/components/PrepCard";
 import { useAuth } from "@/lib/auth";
 import { Alert, Badge, Button, Card, Input, Modal, PageHeader, Select, Skeleton } from "@/components/ui";
 import { MicTest } from "@/components/MicTest";
 import { useToast } from "@/components/toast";
-import { humanError } from "@/lib/errors";
+import { humanError, reportError } from "@/lib/errors";
 import { CITIES, type LawyerProfile } from "@/lib/types";
 import { isValidPhone } from "@/lib/phone";
 import { randomId } from "@/lib/history";
@@ -28,66 +30,133 @@ function Section({ title, icon, children, delay = 0 }: { title: string; icon: Re
   );
 }
 
+/** Attend au plus `ms` : hors ligne, l'écriture serveur ne se résout qu'au retour du réseau. */
+export function settleWithin(promise: Promise<unknown>, ms: number): Promise<"done" | "late"> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve("late"), ms);
+    promise.then(
+      () => {
+        clearTimeout(timer);
+        resolve("done");
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+type SaveStatus = { tone: "success" | "info" | "warning"; text: string };
+
+interface ProfileDraft {
+  nom?: string;
+  telephone?: string;
+  plaque?: string;
+  ville?: string;
+}
+
 function ProfileForm() {
-  const { profile } = useAuth();
+  const { configured, user, profile } = useAuth();
   const toast = useToast();
-  const [form, setForm] = useState({ nom: "", telephone: "", plaque: "", ville: "Douala" });
+  const driver = resolveDriverInfo(useDriverInfo(), profile, user?.uid);
+  // Seuls les champs modifiés : le reste suit le téléphone et le profil, même chargés après coup.
+  const [draft, setDraft] = useState<ProfileDraft>({});
   const [consent, setConsent] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [phoneError, setPhoneError] = useState<string | null>(null);
-  const needsConsent = !profile?.consentAt;
-
-  useEffect(() => {
-    if (profile)
-      setForm({
-        nom: profile.nom ?? "",
-        telephone: profile.telephone ?? "",
-        plaque: profile.plaque ?? "",
-        ville: profile.ville ?? "Douala",
-      });
-  }, [profile]);
+  const [status, setStatus] = useState<SaveStatus | null>(null);
+  const [errors, setErrors] = useState<{ telephone?: string; ville?: string }>({});
+  const needsConsent = configured && !profile?.consentAt;
+  const form = {
+    nom: draft.nom ?? profile?.nom ?? "",
+    telephone: draft.telephone ?? driver.telephone,
+    plaque: draft.plaque ?? profile?.plaque ?? "",
+    ville: draft.ville ?? (villeAConfirmer(driver) ? VILLE_A_CONFIRMER : driver.ville),
+  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!isValidPhone(form.telephone)) return setPhoneError("Numéro invalide. Exemple : 6 99 00 00 00");
-    setPhoneError(null);
+    setStatus(null);
+    const found = {
+      telephone: isValidPhone(form.telephone) ? undefined : PHONE_ERROR,
+      // Enregistrer le profil ne doit jamais confirmer « Douala » à la place du conducteur.
+      ville:
+        form.ville === VILLE_A_CONFIRMER
+          ? "Confirmez « Douala » ou choisissez une autre option avant d'enregistrer."
+          : undefined,
+    };
+    setErrors(found);
+    if (found.telephone || found.ville) return;
+    const local = { telephone: form.telephone, ville: form.ville };
+
+    if (!configured) {
+      const kept = saveDriverInfo(local, user?.uid);
+      return setStatus(
+        kept
+          ? { tone: "success", text: "Conservé sur ce téléphone." }
+          : { tone: "warning", text: "Gardé jusqu'à la fermeture de l'application : le stockage du téléphone est indisponible." },
+      );
+    }
     if (needsConsent && !consent) return toast.error("Cochez la case de consentement pour enregistrer vos informations.");
+
+    const done: SaveStatus = { tone: "success", text: "Profil enregistré." };
+    const failed = (err: unknown) => {
+      reportError(err, "save profile");
+      saveDriverInfo(local, user?.uid);
+      setStatus({ tone: "warning", text: `Numéro et ville conservés sur ce téléphone. Le reste n'a pas été enregistré. ${humanError(err)}` });
+    };
     setSaving(true);
     try {
-      const db = await loadDb();
-      await db.saveProfile(form, needsConsent);
-      toast.success("Profil enregistré.");
+      const saved = loadDb().then((db) => db.saveProfile(form, needsConsent));
+      if ((await settleWithin(saved, navigator.onLine ? 8000 : 1500)) === "done") return setStatus(done);
+      setStatus({
+        tone: "info",
+        text: navigator.onLine
+          ? "Conservé sur ce téléphone. Envoi au serveur en cours."
+          : "Conservé sur ce téléphone. Sera enregistré au retour du réseau.",
+      });
+      saved.then(() => setStatus(done), failed);
     } catch (err) {
-      toast.error(humanError(err));
+      failed(err);
     } finally {
       setSaving(false);
     }
   };
 
-  const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const set = (k: keyof ProfileDraft) => (value: string) => {
+    setDraft((d) => ({ ...d, [k]: value }));
+    setStatus(null);
+  };
 
   return (
-    <form onSubmit={submit} className="space-y-4">
+    <form onSubmit={submit} noValidate className="space-y-4">
       <p className="text-sm text-ink-500">Ces informations sont envoyées à l'avocat uniquement si vous déclenchez un SOS.</p>
       <div className="grid gap-4 sm:grid-cols-2">
-        <Input label="Nom" autoComplete="name" value={form.nom} onChange={set("nom")} placeholder="Christian M." maxLength={80} />
+        {configured && (
+          <Input label="Nom" autoComplete="name" value={form.nom} onChange={(e) => set("nom")(e.target.value)} placeholder="Christian M." maxLength={80} />
+        )}
         <Input
           label="Téléphone"
           type="tel"
           inputMode="tel"
           autoComplete="tel"
           value={form.telephone}
-          onChange={set("telephone")}
+          onChange={(e) => set("telephone")(e.target.value)}
           placeholder="6 99 00 00 00"
-          error={phoneError}
+          error={errors.telephone}
           hint="Pour que l'avocat vous rappelle"
         />
-        <Input label="Plaque d'immatriculation" value={form.plaque} onChange={set("plaque")} placeholder="LT 123 AB" maxLength={16} className="uppercase" />
-        <Select label="Ville" value={form.ville} onChange={set("ville")}>
-          {CITIES.map((c) => (
-            <option key={c}>{c}</option>
-          ))}
-        </Select>
+        {configured && (
+          <Input
+            label="Plaque d'immatriculation"
+            value={form.plaque}
+            onChange={(e) => set("plaque")(e.target.value)}
+            placeholder="LT 123 AB"
+            maxLength={16}
+            className="uppercase"
+          />
+        )}
+        <VilleSelect label="Ville (facultatif)" value={form.ville} onChange={set("ville")} error={errors.ville} />
       </div>
       {needsConsent && (
         <label className="flex cursor-pointer items-start gap-3 rounded-2xl bg-ink-50 p-4 text-sm text-ink-700">
@@ -101,6 +170,7 @@ function ProfileForm() {
       <Button type="submit" loading={saving}>
         Enregistrer
       </Button>
+      {status && <Alert tone={status.tone}>{status.text}</Alert>}
     </form>
   );
 }
@@ -116,25 +186,33 @@ function LawyerSection() {
   useEffect(() => {
     if (!user || !hasAccount) return setLawyer(null);
     let off: (() => void) | undefined;
+    let cancelled = false;
     loadDb().then((db) => {
-      off = db.watchLawyer(user.uid, setLawyer, () => setLawyer(null));
+      if (!cancelled) off = db.watchLawyer(user.uid, setLawyer, () => setLawyer(null));
     });
-    return () => off?.();
+    return () => {
+      cancelled = true;
+      off?.();
+    };
   }, [user, hasAccount]);
+
+  const linkCls =
+    "inline-flex min-h-11 items-center gap-2 rounded-lg text-left text-sm font-semibold text-ink-600 underline underline-offset-4 hover:text-ink-900";
+  const linkContent = (
+    <>
+      <Scale className="h-4 w-4 shrink-0" aria-hidden />
+      Vous êtes avocat ? Rejoindre le réseau
+    </>
+  );
 
   if (!hasAccount) {
     return (
-      <div className="space-y-3">
-        <p className="text-ink-600">Vous êtes avocat ? Rejoignez le réseau pour recevoir les SOS des conducteurs de votre ville.</p>
-        <Link to="/connexion?next=/profil">
-          <Button variant="outline" icon={<Mail className="h-4 w-4" />}>
-            Se connecter pour postuler
-          </Button>
-        </Link>
-      </div>
+      <Link to="/connexion?next=/profil" className={linkCls}>
+        {linkContent}
+      </Link>
     );
   }
-  if (lawyer === undefined) return <Skeleton className="h-20" />;
+  if (lawyer === undefined) return null;
 
   const apply = async (e: FormEvent) => {
     e.preventDefault();
@@ -170,10 +248,9 @@ function LawyerSection() {
   if (!lawyer) {
     return (
       <>
-        <p className="text-ink-600">Vous êtes avocat ? Rejoignez le réseau pour recevoir les SOS des conducteurs de votre ville.</p>
-        <Button className="mt-4" variant="outline" icon={<Scale className="h-4 w-4" />} onClick={() => setOpen(true)}>
-          Devenir avocat partenaire
-        </Button>
+        <button type="button" className={linkCls} onClick={() => setOpen(true)}>
+          {linkContent}
+        </button>
         <Modal
           open={open}
           onClose={() => setOpen(false)}
@@ -205,48 +282,50 @@ function LawyerSection() {
   }
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="font-semibold text-ink-900">{lawyer.nom}</span>
-        {lawyer.verifie ? (
-          <Badge tone="success">
-            <BadgeCheck className="h-3.5 w-3.5" /> Vérifié
-          </Badge>
-        ) : (
-          <Badge tone="warning">
-            <Clock className="h-3.5 w-3.5" /> En attente de validation
-          </Badge>
+    <Section title="Espace avocat" icon={<Scale className="h-5 w-5" />}>
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-semibold text-ink-900">{lawyer.nom}</span>
+          {lawyer.verifie ? (
+            <Badge tone="success">
+              <BadgeCheck className="h-3.5 w-3.5" /> Vérifié
+            </Badge>
+          ) : (
+            <Badge tone="warning">
+              <Clock className="h-3.5 w-3.5" /> En attente de validation
+            </Badge>
+          )}
+          <Badge>{lawyer.ville}</Badge>
+        </div>
+        {lawyer.verifie && role !== "lawyer" && role !== "admin" && (
+          <Alert tone="info">Votre compte vient d'être validé. Les droits se mettent à jour…</Alert>
         )}
-        <Badge>{lawyer.ville}</Badge>
+        {lawyer.verifie && (
+          <>
+            <div className="rounded-2xl bg-ink-50 p-4">
+              <p className="flex items-center gap-2 font-semibold text-ink-900">
+                <Send className="h-4 w-4 text-sky-600" /> Alertes Telegram
+              </p>
+              {lawyer.telegramChatId ? (
+                <p className="mt-1 text-sm text-brand-700">Telegram est relié : vous recevez les SOS de {lawyer.ville}.</p>
+              ) : TELEGRAM_BOT ? (
+                <>
+                  <p className="mt-1 text-sm text-ink-600">Reliez Telegram pour recevoir les SOS instantanément, même app fermée.</p>
+                  <Button size="sm" className="mt-3" variant="outline" onClick={linkTelegram}>
+                    Relier Telegram
+                  </Button>
+                </>
+              ) : (
+                <p className="mt-1 text-sm text-ink-500">Bot Telegram non configuré.</p>
+              )}
+            </div>
+            <Link to="/avocat">
+              <Button icon={<Scale className="h-4 w-4" />}>Ouvrir l'espace avocat</Button>
+            </Link>
+          </>
+        )}
       </div>
-      {lawyer.verifie && role !== "lawyer" && role !== "admin" && (
-        <Alert tone="info">Votre compte vient d'être validé. Les droits se mettent à jour…</Alert>
-      )}
-      {lawyer.verifie && (
-        <>
-          <div className="rounded-2xl bg-ink-50 p-4">
-            <p className="flex items-center gap-2 font-semibold text-ink-900">
-              <Send className="h-4 w-4 text-sky-600" /> Alertes Telegram
-            </p>
-            {lawyer.telegramChatId ? (
-              <p className="mt-1 text-sm text-brand-700">Telegram est relié : vous recevez les SOS de {lawyer.ville}.</p>
-            ) : TELEGRAM_BOT ? (
-              <>
-                <p className="mt-1 text-sm text-ink-600">Reliez Telegram pour recevoir les SOS instantanément, même app fermée.</p>
-                <Button size="sm" className="mt-3" variant="outline" onClick={linkTelegram}>
-                  Relier Telegram
-                </Button>
-              </>
-            ) : (
-              <p className="mt-1 text-sm text-ink-500">Bot Telegram non configuré.</p>
-            )}
-          </div>
-          <Link to="/avocat">
-            <Button icon={<Scale className="h-4 w-4" />}>Ouvrir l'espace avocat</Button>
-          </Link>
-        </>
-      )}
-    </div>
+    </Section>
   );
 }
 
@@ -322,8 +401,34 @@ export default function Profile() {
         </Alert>
       )}
 
+      <Section title="Mes informations" icon={<Smartphone className="h-5 w-5" />} delay={40}>
+        <ProfileForm />
+      </Section>
+
+      <Section title="Micro" icon={<Mic className="h-5 w-5" />} delay={80}>
+        <MicTest />
+      </Section>
+
+      {!install.installed && (
+        <Card className="flex animate-fade-up items-center justify-between gap-3 p-5" style={{ animationDelay: "100ms" }}>
+          <div>
+            <p className="font-bold text-ink-900">Installer l'application</p>
+            <p className="text-sm text-ink-500">Accès en un geste, fonctionne sans réseau.</p>
+          </div>
+          {install.canPrompt ? (
+            <Button variant="brand" onClick={() => void install.prompt()}>
+              Installer
+            </Button>
+          ) : (
+            <Link to="/installer">
+              <Button variant="outline">Voir comment</Button>
+            </Link>
+          )}
+        </Card>
+      )}
+
       {configured && (
-        <Section title="Compte" icon={<UserRound className="h-5 w-5" />}>
+        <Section title="Compte" icon={<UserRound className="h-5 w-5" />} delay={120}>
           {!ready ? (
             <Skeleton className="h-12" />
           ) : hasAccount ? (
@@ -351,45 +456,13 @@ export default function Profile() {
         </Section>
       )}
 
-      {configured && (
-        <Section title="Mes informations" icon={<Smartphone className="h-5 w-5" />} delay={40}>
-          <ProfileForm />
-        </Section>
-      )}
-
-      <Section title="Micro" icon={<Mic className="h-5 w-5" />} delay={80}>
-        <MicTest />
-      </Section>
-
-      {!install.installed && (
-        <Card className="flex animate-fade-up items-center justify-between gap-3 p-5" style={{ animationDelay: "100ms" }}>
-          <div>
-            <p className="font-bold text-ink-900">Installer l'application</p>
-            <p className="text-sm text-ink-500">Accès en un geste, fonctionne sans réseau.</p>
-          </div>
-          {install.canPrompt ? (
-            <Button variant="brand" onClick={() => void install.prompt()}>
-              Installer
-            </Button>
-          ) : (
-            <Link to="/installer">
-              <Button variant="outline">Voir comment</Button>
-            </Link>
-          )}
-        </Card>
-      )}
-
-      {configured && (
-        <Section title="Espace avocat" icon={<Scale className="h-5 w-5" />} delay={120}>
-          <LawyerSection />
-        </Section>
-      )}
+      {configured && <LawyerSection />}
 
       {configured && hasAccount && role !== "admin" && hash === "#admin" && <AdminClaim />}
 
       {configured && user && (
         <div className="pt-4">
-          <Button variant="ghost" className="text-sos-600 hover:bg-sos-50" icon={<Trash2 className="h-4 w-4" />} onClick={() => setConfirmDelete(true)}>
+          <Button variant="ghost" className="text-sos-700 hover:bg-sos-50" icon={<Trash2 className="h-4 w-4" />} onClick={() => setConfirmDelete(true)}>
             Supprimer mon compte et mes données
           </Button>
         </div>

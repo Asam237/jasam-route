@@ -6,7 +6,9 @@ import { setGlobalOptions, logger } from "firebase-functions/v2";
 import { onDocumentCreated } from "firebase-functions/v2/firestore";
 import { HttpsError, onCall, onRequest, type CallableRequest } from "firebase-functions/v2/https";
 import { defineSecret, defineString } from "firebase-functions/params";
-import { sendTelegram, sosMessage } from "./telegram.js";
+import { sendTelegram } from "./telegram.js";
+import { runSosAlert } from "./sosAlert.js";
+import { knownCity } from "./audience.js";
 import { sanitizeInfraction } from "./infractions.js";
 
 initializeApp();
@@ -43,43 +45,38 @@ async function setRole(uid: string, role: Role) {
 }
 
 // ---------------------------------------------------------------------------
-// SOS : alerte Telegram des avocats disponibles de la ville
+// SOS : alerte Telegram des avocats disponibles de la ville, puis de tout le Cameroun
 // ---------------------------------------------------------------------------
 
 export const sosNotify = onDocumentCreated(
-  { document: "sos_alerts/{sosId}", secrets: [TELEGRAM_BOT_TOKEN], retry: false },
+  { document: "sos_alerts/{sosId}", secrets: [TELEGRAM_BOT_TOKEN], retry: false, timeoutSeconds: 120 },
   async (event) => {
     const snap = event.data;
     if (!snap) return;
-    const sos = snap.data();
-    const ville = typeof sos.ville === "string" ? sos.ville : "Douala";
-
-    const lawyers = await db
-      .collection("lawyers")
-      .where("ville", "==", ville)
-      .where("verifie", "==", true)
-      .where("disponible", "==", true)
-      .get();
-
-    const chatIds = lawyers.docs.map((d) => d.get("telegramChatId") as string | undefined).filter((x): x is string => !!x);
-    const link = `${APP_URL.value()}/avocat/dossier/${snap.id}`;
-    const message = sosMessage({ ville, authority: sos.authority ?? null, hasGps: !!sos.position });
     const token = TELEGRAM_BOT_TOKEN.value();
-
-    const results = await Promise.allSettled(chatIds.map((chatId) => sendTelegram(token, chatId, message, { text: "Ouvrir le dossier", url: link })));
-    const sent = results.filter((r) => r.status === "fulfilled").length;
-    results.forEach((r) => r.status === "rejected" && logger.warn("Telegram send failed", r.reason));
-
-    // Personne n'est disponible : on prévient l'équipe JASAMTECH.
     const adminChat = ADMIN_TELEGRAM_CHAT_ID.value();
-    if (sent === 0 && adminChat) {
-      await sendTelegram(token, adminChat, `⚠️ SOS sans avocat disponible à ${ville}.\n\n${message}`, { text: "Voir", url: link }).catch((e) =>
-        logger.error("Admin alert failed", e),
-      );
-    }
+    // L'identifiant est créé sur le téléphone : il est encodé avant d'entrer dans le lien.
+    const url = `${APP_URL.value()}/avocat/dossier/${encodeURIComponent(snap.id)}`;
 
-    await snap.ref.update({ notifiedAt: FieldValue.serverTimestamp(), notifiedCount: sent });
-    logger.info("SOS notified", { sosId: snap.id, ville, candidates: chatIds.length, sent });
+    const result = await runSosAlert(snap.data(), {
+      readSos: async () => (await snap.ref.get()).data(),
+      findLawyers: async (city) => {
+        let query = db.collection("lawyers").where("verifie", "==", true).where("disponible", "==", true);
+        if (city) query = query.where("ville", "==", city);
+        return (await query.get()).docs.map((d) => ({ id: d.id, telegramChatId: d.get("telegramChatId") }));
+      },
+      send: (chatId, message) => sendTelegram(token, chatId, message, { text: "Ouvrir le dossier", url }),
+      sendAdmin: adminChat ? (message) => sendTelegram(token, adminChat, message, { text: "Voir", url }) : undefined,
+      writeCountryScope: async () => {
+        await snap.ref.update({ alertScope: "country" });
+      },
+      writeResult: async (alertScope, notifiedCount) => {
+        await snap.ref.update({ alertScope, notifiedAt: FieldValue.serverTimestamp(), notifiedCount });
+      },
+      logError: (message, detail) => logger.warn(message, { sosId: snap.id, detail: String(detail) }),
+    });
+
+    if (result) logger.info("SOS notified", { sosId: snap.id, ...result });
   },
 );
 
@@ -113,10 +110,14 @@ export const telegramWebhook = onRequest({ secrets: [TELEGRAM_BOT_TOKEN, TELEGRA
             telegramLinkedAt: FieldValue.serverTimestamp(),
             telegramLinkCode: FieldValue.delete(),
           });
+          // Message en Markdown : pas de caractère de mise en forme ou de lien venu du profil.
+          const nom = String(doc.get("nom") ?? "").replace(/[_*`[\]]/g, "");
+          const city = knownCity(doc.get("ville"));
+          const scope = city ? `les SOS de ${city} et les alertes nationales` : "les alertes nationales";
           await sendTelegram(
             token,
             String(chatId),
-            `✅ Compte relié, Maître ${doc.get("nom") ?? ""}.\nVous recevrez ici les SOS de ${doc.get("ville")} quand vous êtes « disponible » dans l'app.`,
+            `✅ Compte relié, Maître ${nom}.\nVous recevrez ici ${scope} quand vous êtes « disponible » dans l'app.`,
           );
         }
       }

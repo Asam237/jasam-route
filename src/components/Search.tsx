@@ -1,6 +1,6 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router-dom";
-import { ChevronRight, Search as SearchIcon, X, AlertTriangle, Truck } from "lucide-react";
+import { Check, ChevronRight, Search as SearchIcon, X, AlertTriangle, Truck } from "lucide-react";
 import { useInfractionBase } from "@/legal/store";
 import { formatFcfa, type ResolvedInfraction } from "@/legal/resolve";
 import { AUTHORITIES, AUTHORITY_KEYS, type AuthorityKey } from "@/legal/authorities";
@@ -18,9 +18,21 @@ export function AuthorityPicker({
   onChange: (k: AuthorityKey | null) => void;
   dark?: boolean;
 }) {
+  const groupRef = useRef<HTMLDivElement>(null);
+
+  // Clavier d'un groupe radio : une seule puce tabulable, les flèches déplacent et choisissent.
+  const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>, i: number) => {
+    const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const next = (i + step + AUTHORITY_KEYS.length) % AUTHORITY_KEYS.length;
+    onChange(AUTHORITY_KEYS[next]);
+    groupRef.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus();
+  };
+
   return (
-    <div role="radiogroup" aria-label="Qui vous contrôle ?" className="flex flex-wrap gap-2">
-      {AUTHORITY_KEYS.map((k) => {
+    <div ref={groupRef} role="radiogroup" aria-label="Qui vous contrôle ?" className="flex flex-wrap gap-2">
+      {AUTHORITY_KEYS.map((k, i) => {
         const active = value === k;
         return (
           <button
@@ -28,9 +40,12 @@ export function AuthorityPicker({
             type="button"
             role="radio"
             aria-checked={active}
+            tabIndex={active || (!value && i === 0) ? 0 : -1}
+            onKeyDown={(e) => onKeyDown(e, i)}
             onClick={() => onChange(active ? null : k)}
             className={cx(
-              "rounded-full border px-3.5 py-2 text-sm font-semibold transition-all duration-150 active:scale-95",
+              "inline-flex min-h-11 items-center gap-1.5 rounded-full border px-3.5 py-2 text-sm font-semibold transition-all duration-150 active:scale-95",
+              dark && "focus-visible:outline-brand-400",
               dark
                 ? active
                   ? "border-white bg-white text-ink-900"
@@ -40,6 +55,7 @@ export function AuthorityPicker({
                   : "border-ink-200 bg-white text-ink-700 hover:border-ink-300",
             )}
           >
+            {active && <Check className="h-4 w-4 shrink-0" aria-hidden />}
             {AUTHORITIES[k].short}
           </button>
         );
@@ -53,13 +69,11 @@ export function ResultRow({
   href,
   onSelect,
   dark,
-  index = 0,
 }: {
   inf: ResolvedInfraction;
   href?: string;
   onSelect?: () => void;
   dark?: boolean;
-  index?: number;
 }) {
   const content = (
     <>
@@ -81,22 +95,21 @@ export function ResultRow({
           </p>
         )}
       </div>
-      <ChevronRight className={cx("h-5 w-5 shrink-0 transition-transform group-hover:translate-x-0.5", dark ? "text-white/40" : "text-ink-300")} />
+      <ChevronRight className={cx("h-5 w-5 shrink-0 transition-transform group-hover:translate-x-0.5", dark ? "text-white/60" : "text-ink-400")} />
     </>
   );
   const cls = cx(
-    "group flex w-full animate-fade-up items-center gap-3 rounded-2xl p-4 text-left transition-colors",
-    dark ? "bg-white/5 hover:bg-white/10" : "border border-ink-100 bg-white shadow-card hover:border-ink-200",
+    "group flex min-h-16 w-full animate-fade-up items-center gap-3 rounded-2xl p-4 text-left transition-colors",
+    dark ? "bg-white/5 hover:bg-white/10 focus-visible:outline-brand-400" : "border border-ink-100 bg-white shadow-card hover:border-ink-200",
   );
-  const style = { animationDelay: `${Math.min(index, 6) * 30}ms` };
   if (href)
     return (
-      <Link to={href} className={cls} style={style}>
+      <Link to={href} className={cls}>
         {content}
       </Link>
     );
   return (
-    <button type="button" onClick={onSelect} className={cls} style={style}>
+    <button type="button" onClick={onSelect} className={cls}>
       {content}
     </button>
   );
@@ -123,7 +136,7 @@ export function SearchInput({
   const ref = useRef<HTMLInputElement>(null);
   return (
     <div className="relative">
-      <SearchIcon className={cx("pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2", dark ? "text-white/50" : "text-ink-400")} />
+      <SearchIcon className={cx("pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2", dark ? "text-white/70" : "text-ink-500")} />
       <input
         ref={ref}
         type="search"
@@ -138,10 +151,10 @@ export function SearchInput({
         placeholder="Motif : extincteur, stationnement…"
         aria-label="Rechercher une infraction"
         className={cx(
-          "h-14 w-full rounded-2xl pl-12 pr-12 text-[17px] transition focus:outline-none",
+          "min-h-14 w-full rounded-2xl pl-12 pr-14 text-[17px] transition focus:outline-none",
           dark
-            ? "bg-white/10 text-white placeholder:text-white/40 focus:bg-white/15 focus:ring-2 focus:ring-white/30"
-            : "border border-ink-200 bg-white text-ink-900 shadow-card placeholder:text-ink-400 focus:border-brand-500 focus:ring-4 focus:ring-brand-500/15",
+            ? "bg-white/10 text-white placeholder:text-white/70 focus:bg-white/15 focus:ring-2 focus:ring-brand-400"
+            : "border border-ink-400 bg-white text-ink-900 shadow-card placeholder:text-ink-500 focus:border-brand-700 focus:ring-2 focus:ring-brand-700",
         )}
       />
       {value && (
@@ -151,7 +164,10 @@ export function SearchInput({
             onChange("");
             ref.current?.focus();
           }}
-          className={cx("absolute right-3 top-1/2 -translate-y-1/2 rounded-full p-1.5", dark ? "text-white/60 hover:bg-white/10" : "text-ink-400 hover:bg-ink-100")}
+          className={cx(
+            "absolute right-1.5 top-1/2 grid h-11 w-11 -translate-y-1/2 place-items-center rounded-full",
+            dark ? "text-white/70 hover:bg-white/10 focus-visible:outline-brand-400" : "text-ink-500 hover:bg-ink-100",
+          )}
           aria-label="Effacer"
         >
           <X className="h-4 w-4" />
@@ -188,12 +204,11 @@ export function InfractionSearch({
       {debounced.trim().length >= 2 ? (
         results.length > 0 ? (
           <ul className="space-y-2.5" aria-label="Résultats">
-            {results.map((r, i) => (
+            {results.map((r) => (
               <li key={r.slug}>
                 <ResultRow
                   inf={r}
                   dark={dark}
-                  index={i}
                   href={onSelect ? undefined : `/infraction/${r.slug}${authorityParam}`}
                   onSelect={onSelect ? () => onSelect(r.slug) : undefined}
                 />
@@ -213,8 +228,8 @@ export function InfractionSearch({
               type="button"
               onClick={() => setQuery(s)}
               className={cx(
-                "rounded-full px-3 py-1.5 text-sm transition",
-                dark ? "bg-white/5 text-white/70 hover:bg-white/10" : "bg-ink-100 text-ink-600 hover:bg-ink-200",
+                "min-h-11 rounded-full px-4 py-2 text-sm transition",
+                dark ? "bg-white/5 text-white/70 hover:bg-white/10 focus-visible:outline-brand-400" : "bg-ink-100 text-ink-600 hover:bg-ink-200",
               )}
             >
               {s}

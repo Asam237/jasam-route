@@ -13,7 +13,7 @@ export function Logo() {
     <span className="flex items-center gap-2.5">
       <LogoMark />
       <span className="text-[17px] font-extrabold tracking-tight text-ink-900">
-        JASAM<span className="text-brand-600">·</span>ROUTE
+        JASAM<span className="text-brand-700">·</span>ROUTE
       </span>
     </span>
   );

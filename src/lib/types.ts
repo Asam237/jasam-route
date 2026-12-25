@@ -24,7 +24,10 @@ export interface UserProfile {
   nom?: string;
   telephone?: string;
   plaque?: string;
+  /** "" ou absente : tout le Cameroun. */
   ville?: string;
+  /** Copie de la ville confirmée par le conducteur. */
+  villeConfirmee?: string;
   role?: Role;
   consentAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -65,6 +68,8 @@ export interface SosAlert {
   clientCreatedAt?: Timestamp;
   notifiedAt?: Timestamp;
   notifiedCount?: number;
+  /** Portée réelle de l'alerte, écrite par le serveur. */
+  alertScope?: "city" | "country";
   takenAt?: Timestamp;
   openedAt?: Timestamp;
   closedAt?: Timestamp;

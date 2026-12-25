@@ -20,8 +20,20 @@ import {
 import { getBlob, ref } from "firebase/storage";
 import { httpsCallable } from "firebase/functions";
 import { fb } from "./firebase";
-import type { AudioChunkDoc, Infraction, LawyerProfile, SosAlert, UserProfile } from "./types";
+import { firebaseConfigured } from "./config";
+import { CITIES, type AudioChunkDoc, type Infraction, type LawyerProfile, type SosAlert, type UserProfile } from "./types";
 import { ensureUser } from "./session";
+import {
+  bindDriverInfo,
+  canSyncProfile,
+  cleanTelephone,
+  cleanVille,
+  clearDriverInfo,
+  markDriverInfoSynced,
+  readDriverInfo,
+  saveDriverInfo,
+} from "./driverInfo";
+import { reportError } from "./errors";
 
 const db = () => fb().db;
 
@@ -31,24 +43,89 @@ const toSos = (d: QueryDocumentSnapshot<DocumentData> | { id: string; data: () =
 type OnError = (e: unknown) => void;
 
 // ---------- Profil ----------
+/** Tentatives faites pendant cette session, pour ne pas réécrire en boucle après un refus. */
+const attempted = new Set<string>();
+
+/**
+ * `villeConfirmee` part dans une écriture séparée : des règles pas encore à jour la refusent
+ * sans faire perdre le reste du profil, y compris pour une écriture mise en file hors ligne.
+ * Jamais attendue : hors ligne, elle ne se résout qu'au retour du réseau.
+ */
+function writeConfirmation(uid: string, villeConfirmee: string) {
+  attempted.add(`${uid}|${villeConfirmee}`);
+  updateDoc(doc(db(), "users", uid), { villeConfirmee }).catch((e) => reportError(e, "save villeConfirmee"));
+}
+
 export async function saveProfile(data: Pick<UserProfile, "nom" | "telephone" | "plaque" | "ville">, firstConsent: boolean) {
+  const telephone = cleanTelephone(data.telephone ?? "");
+  const ville = cleanVille(data.ville ?? "");
+  // Sur le téléphone d'abord : le SOS dispose de la valeur même si le serveur est injoignable.
+  saveDriverInfo({ telephone, ville }, firebaseConfigured ? fb().auth.currentUser?.uid : null);
+  const savedAt = readDriverInfo()?.updatedAt;
+
   const user = await ensureUser();
+  bindDriverInfo(user.uid);
   const clean = {
     nom: (data.nom ?? "").trim().slice(0, 80),
-    telephone: (data.telephone ?? "").replace(/[^\d+]/g, "").slice(0, 20),
+    telephone,
     plaque: (data.plaque ?? "").trim().toUpperCase().slice(0, 16),
-    ville: (data.ville ?? "Douala").slice(0, 40),
+    ville,
     updatedAt: serverTimestamp(),
     ...(firstConsent ? { consentAt: serverTimestamp() } : {}),
   };
-  await setDoc(doc(db(), "users", user.uid), clean, { merge: true });
+  const saved = setDoc(doc(db(), "users", user.uid), clean, { merge: true });
+  writeConfirmation(user.uid, ville);
+  await saved;
+  if (savedAt !== undefined) markDriverInfoSynced(savedAt);
+}
+
+/** Copie la saisie locale en attente vers users/{uid}, si le consentement est enregistré. */
+export async function syncDriverInfo(uid: string, profile: UserProfile | null): Promise<void> {
+  const info = readDriverInfo();
+  if (!info || info.uid !== uid || !canSyncProfile(profile) || fb().auth.currentUser?.uid !== uid) return;
+
+  if (!info.pending) {
+    // Confirmation refusée plus tôt par d'anciennes règles : un nouvel essai par session.
+    const v = info.villeConfirmee;
+    if (v && profile?.ville === v && profile.villeConfirmee !== v && !attempted.has(`${uid}|${v}`)) writeConfirmation(uid, v);
+    return;
+  }
+
+  const key = `${uid}|#${info.updatedAt}`;
+  if (attempted.has(key)) return;
+  attempted.add(key);
+  const saved = setDoc(
+    doc(db(), "users", uid),
+    {
+      ...(info.telephone !== null ? { telephone: info.telephone } : {}),
+      ...(info.ville !== null ? { ville: info.ville } : {}),
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true },
+  );
+  if (info.ville !== null) writeConfirmation(uid, info.villeConfirmee);
+  try {
+    await saved;
+    markDriverInfoSynced(info.updatedAt);
+  } catch (e) {
+    reportError(e, "sync driver info"); // reste en attente, réessayé à la prochaine session
+  }
 }
 
 // ---------- SOS (conducteur) ----------
-export function watchSos(id: string, cb: (s: SosAlert | null) => void, onError?: OnError): Unsubscribe {
+export type WatchedSos = SosAlert & { hasPendingWrites?: boolean };
+
+/** `metadata` : signale aussi les écritures locales pas encore acquittées par le serveur. */
+export function watchSos(
+  id: string,
+  cb: (s: WatchedSos | null) => void,
+  onError?: OnError,
+  { metadata = false }: { metadata?: boolean } = {},
+): Unsubscribe {
   return onSnapshot(
     doc(db(), "sos_alerts", id),
-    (snap) => cb(snap.exists() ? toSos(snap) : null),
+    { includeMetadataChanges: metadata },
+    (snap) => cb(snap.exists() ? { ...toSos(snap), ...(metadata ? { hasPendingWrites: snap.metadata.hasPendingWrites } : {}) } : null),
     (e) => onError?.(e),
   );
 }
@@ -58,9 +135,24 @@ export function watchMySos(uid: string, cb: (s: SosAlert[]) => void, onError?: O
   return onSnapshot(q, (snap) => cb(snap.docs.map(toSos)), (e) => onError?.(e));
 }
 
-export function watchChunks(sosId: string, cb: (c: AudioChunkDoc[]) => void, onError?: OnError): Unsubscribe {
+export function watchChunks(
+  sosId: string,
+  cb: (c: (AudioChunkDoc & { hasPendingWrites?: boolean })[]) => void,
+  onError?: OnError,
+  { metadata = false }: { metadata?: boolean } = {},
+): Unsubscribe {
   const q = query(collection(db(), "sos_alerts", sosId, "chunks"), orderBy("seq", "asc"));
-  return onSnapshot(q, (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as AudioChunkDoc)), (e) => onError?.(e));
+  return onSnapshot(
+    q,
+    { includeMetadataChanges: metadata },
+    (snap) =>
+      cb(
+        snap.docs.map(
+          (d) => ({ id: d.id, ...d.data(), ...(metadata ? { hasPendingWrites: d.metadata.hasPendingWrites } : {}) }) as AudioChunkDoc,
+        ),
+      ),
+    (e) => onError?.(e),
+  );
 }
 
 export async function closeSosAsDriver(id: string) {
@@ -76,7 +168,15 @@ export function watchLawyer(uid: string, cb: (l: LawyerProfile | null) => void, 
   );
 }
 
+/** Contrairement au conducteur, un avocat doit avoir une ville. */
+function assertLawyerCity(ville: string) {
+  if (!(CITIES as readonly string[]).includes(ville)) {
+    throw Object.assign(new Error("La ville d'exercice est obligatoire."), { code: "invalid-argument" });
+  }
+}
+
 export async function applyAsLawyer(data: Pick<LawyerProfile, "nom" | "telephone" | "ville" | "barreau">) {
+  assertLawyerCity(data.ville);
   const user = await ensureUser();
   await setDoc(doc(db(), "lawyers", user.uid), {
     nom: data.nom.trim(),
@@ -90,6 +190,7 @@ export async function applyAsLawyer(data: Pick<LawyerProfile, "nom" | "telephone
 }
 
 export async function updateLawyer(uid: string, patch: Partial<Pick<LawyerProfile, "disponible" | "telephone" | "ville" | "telegramLinkCode">>) {
+  if (patch.ville !== undefined) assertLawyerCity(patch.ville);
   await updateDoc(doc(db(), "lawyers", uid), patch);
 }
 
@@ -205,4 +306,10 @@ function call<I, O>(name: string) {
 export const publishInfractions = call<void, { version: number; count: number }>("publishInfractions");
 export const verifyLawyer = call<{ uid: string; approve: boolean }, { ok: true }>("verifyLawyer");
 export const claimAdmin = call<void, { ok: true }>("claimAdmin");
-export const deleteMyAccount = call<void, { ok: true }>("deleteMyAccount");
+const deleteRemoteAccount = call<void, { ok: true }>("deleteMyAccount");
+/** Après une suppression réussie, efface aussi les valeurs gardées sur le téléphone. */
+export async function deleteMyAccount(): Promise<{ ok: true }> {
+  const result = await deleteRemoteAccount();
+  clearDriverInfo();
+  return result;
+}

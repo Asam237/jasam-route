@@ -1,19 +1,24 @@
-const AUTHORITY_LABELS: Record<string, string> = {
-  POLICE: "Police Nationale",
-  GENDARMERIE: "Gendarmerie",
-  POLICE_MUNI: "Police Municipale",
-};
+import type { AlertScope, City } from "./audience.js";
+
+const AUTHORITY_LABELS = new Map<unknown, string>([
+  ["POLICE", "Police Nationale"],
+  ["GENDARMERIE", "Gendarmerie"],
+  ["POLICE_MUNI", "Police Municipale"],
+]);
 
 /**
- * Message volontairement sans nom ni téléphone : Telegram est un service tiers.
- * Les données personnelles restent dans l'app, accessibles après connexion.
+ * Message volontairement limité à la ville ou à la portée, à l'heure et au type d'agent : Telegram est
+ * un service tiers. Il est envoyé en Markdown : aucun texte venu du téléphone n'y est recopié, la ville
+ * sort de la liste officielle et un type d'agent inconnu est omis.
  */
-export function sosMessage(p: { ville: string; authority: string | null; hasGps: boolean }): string {
-  const time = new Intl.DateTimeFormat("fr-FR", { hour: "2-digit", minute: "2-digit", timeZone: "Africa/Douala" }).format(new Date());
+export function sosMessage(p: { city: City | null; scope: AlertScope; authority: unknown; at: Date }): string {
+  const time = new Intl.DateTimeFormat("fr-FR", { hour: "2-digit", minute: "2-digit", timeZone: "Africa/Douala" }).format(p.at);
+  let title = "Nouveau SOS, ville non précisée (alerte nationale)";
+  if (p.city) title = p.scope === "city" ? `Nouveau SOS à ${p.city}` : `Nouveau SOS à ${p.city}, aucun avocat joint sur place (alerte nationale)`;
+  const authority = AUTHORITY_LABELS.get(p.authority);
   const lines = [
-    `🚨 *Nouveau SOS à ${p.ville}* (${time})`,
-    p.authority ? `Contrôle : ${AUTHORITY_LABELS[p.authority] ?? p.authority}` : null,
-    p.hasGps ? "📍 Position GPS disponible" : null,
+    `🚨 *${title}* (${time})`,
+    authority ? `Contrôle : ${authority}` : null,
     "",
     "Le premier avocat qui clique sur « Je prends » est assigné.",
   ];

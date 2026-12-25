@@ -90,7 +90,13 @@ export default function HistoryPage() {
         subtitle="Vos contrôles et vos dossiers SOS."
         action={
           controls && controls.length > 0 ? (
-            <Button variant="ghost" size="sm" icon={<Trash2 className="h-4 w-4" />} onClick={() => setConfirm(true)}>
+            <Button
+              variant="ghost"
+              className="min-w-12 shrink-0"
+              icon={<Trash2 className="h-5 w-5" aria-hidden />}
+              onClick={() => setConfirm(true)}
+              aria-label="Effacer l'historique local"
+            >
               <span className="hidden sm:inline">Effacer</span>
             </Button>
           ) : null
@@ -108,8 +114,8 @@ export default function HistoryPage() {
           icon={<HistoryIcon className="h-6 w-6" />}
           title="Aucun contrôle pour l'instant"
           action={
-            <Link to="/">
-              <Button>Retour à l'accueil</Button>
+            <Link to="/" className="inline-block rounded-xl">
+              <Button tabIndex={-1}>Retour à l'accueil</Button>
             </Link>
           }
         >
@@ -117,19 +123,24 @@ export default function HistoryPage() {
         </EmptyState>
       ) : (
         <ul className="space-y-3">
-          {rows.map((r, i) => {
+          {rows.map((r) => {
+            const details = [
+              r.durationMs !== null ? `Durée ${formatDuration(r.durationMs)}` : r.sosId ? null : "En cours",
+              r.authority && r.authority in AUTHORITIES ? AUTHORITIES[r.authority as keyof typeof AUTHORITIES].label : null,
+              r.lawyerNom,
+            ]
+              .filter(Boolean)
+              .join(" · ");
             const inner = (
-              <Card className="group flex animate-fade-up items-center gap-4 p-4 transition hover:border-ink-200" style={{ animationDelay: `${Math.min(i, 8) * 30}ms` }}>
-                <span className={`grid h-11 w-11 shrink-0 place-items-center rounded-xl ${r.sosId ? "bg-sos-50 text-sos-600" : "bg-ink-100 text-ink-500"}`}>
+              <Card className="group flex animate-fade-up items-center gap-4 p-4 transition hover:border-ink-200">
+                <span className={`grid h-11 w-11 shrink-0 place-items-center rounded-xl ${r.sosId ? "bg-sos-50 text-sos-700" : "bg-ink-100 text-ink-500"}`} aria-hidden>
                   {r.sosId ? <Siren className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <p className="font-semibold text-ink-900">{formatDateTime(r.at)}</p>
-                  <p className="truncate text-sm text-ink-500">
-                    {r.durationMs !== null ? `Durée ${formatDuration(r.durationMs)}` : r.sosId ? "SOS" : "En cours"}
-                    {r.authority && r.authority in AUTHORITIES ? ` · ${AUTHORITIES[r.authority as keyof typeof AUTHORITIES].label}` : ""}
-                    {r.lawyerNom ? ` · ${r.lawyerNom}` : ""}
+                  <p className="font-semibold text-ink-900">
+                    {r.sosId ? "SOS" : "Contrôle"} · {formatDateTime(r.at)}
                   </p>
+                  {details && <p className="break-words text-sm text-ink-500">{details}</p>}
                   {r.sosId && (
                     <div className="mt-1.5">
                       {r.sosStatus ? (
@@ -140,10 +151,10 @@ export default function HistoryPage() {
                     </div>
                   )}
                 </div>
-                {r.sosId && <ChevronRight className="h-5 w-5 text-ink-300 transition-transform group-hover:translate-x-0.5" />}
+                {r.sosId && <ChevronRight className="h-5 w-5 shrink-0 text-ink-400 transition-transform group-hover:translate-x-0.5" aria-hidden />}
               </Card>
             );
-            return <li key={r.key}>{r.sosId ? <Link to={`/sos/${r.sosId}`}>{inner}</Link> : inner}</li>;
+            return <li key={r.key}>{r.sosId ? <Link to={`/sos/${r.sosId}`} className="block rounded-2xl">{inner}</Link> : inner}</li>;
           })}
         </ul>
       )}

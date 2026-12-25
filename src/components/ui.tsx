@@ -2,6 +2,7 @@ import {
   forwardRef,
   useEffect,
   useId,
+  useRef,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
@@ -9,7 +10,7 @@ import {
   type TextareaHTMLAttributes,
 } from "react";
 import { createPortal } from "react-dom";
-import { Loader2, X } from "lucide-react";
+import { AlertCircle, Loader2, X } from "lucide-react";
 
 export function cx(...c: (string | false | null | undefined)[]) {
   return c.filter(Boolean).join(" ");
@@ -21,16 +22,16 @@ type Size = "sm" | "md" | "lg" | "xl";
 
 const variants: Record<Variant, string> = {
   primary: "bg-ink-900 text-white hover:bg-ink-800 active:bg-ink-700 shadow-sm",
-  brand: "bg-brand-600 text-white hover:bg-brand-700 active:bg-brand-800 shadow-sm",
-  danger: "bg-sos-600 text-white hover:bg-sos-700 shadow-sm",
+  brand: "bg-brand-700 text-white hover:bg-brand-800 active:bg-brand-800 shadow-sm",
+  danger: "bg-sos-700 text-white hover:brightness-90 active:brightness-75 shadow-sm",
   outline: "border border-ink-200 bg-white text-ink-900 hover:bg-ink-50 active:bg-ink-100",
   ghost: "text-ink-700 hover:bg-ink-100 active:bg-ink-200",
   subtle: "bg-ink-100 text-ink-900 hover:bg-ink-200",
 };
 const sizes: Record<Size, string> = {
-  sm: "h-9 px-3 text-sm gap-1.5 rounded-lg",
-  md: "h-11 px-4 text-[15px] gap-2 rounded-xl",
-  lg: "h-[52px] px-5 text-base gap-2 rounded-xl",
+  sm: "min-h-11 px-3 py-1.5 text-sm gap-1.5 rounded-lg",
+  md: "min-h-12 px-4 py-2 text-[15px] gap-2 rounded-xl",
+  lg: "min-h-[52px] px-5 py-2 text-base gap-2 rounded-xl",
   xl: "min-h-[64px] px-6 text-lg gap-3 rounded-2xl",
 };
 
@@ -40,10 +41,12 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   loading?: boolean;
   icon?: ReactNode;
   block?: boolean;
+  /** Fond sombre : anneau de focus clair. */
+  dark?: boolean;
 }
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
-  { variant = "primary", size = "md", loading, icon, block, className, children, disabled, ...rest },
+  { variant = "primary", size = "md", loading, icon, block, dark, className, children, disabled, ...rest },
   ref,
 ) {
   return (
@@ -53,7 +56,8 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       className={cx(
         "inline-flex select-none items-center justify-center font-semibold transition-[background-color,transform,box-shadow] duration-150",
         "active:scale-[.98] disabled:pointer-events-none disabled:opacity-50",
-        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-2",
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2",
+        dark ? "focus-visible:ring-brand-400 focus-visible:ring-offset-black" : "focus-visible:ring-brand-700",
         variants[variant],
         sizes[size],
         block && "w-full",
@@ -100,6 +104,12 @@ interface FieldProps {
   error?: string | null;
 }
 
+/** Identifiant du message (erreur ou aide) à relier au champ par aria-describedby. */
+function describedBy(id: string, { hint, error }: Pick<FieldProps, "hint" | "error">, extra?: string) {
+  const own = error ? `${id}-error` : hint ? `${id}-hint` : null;
+  return cx(extra, own) || undefined;
+}
+
 export function Field({ label, hint, error, id, children }: FieldProps & { id: string; children: ReactNode }) {
   return (
     <div className="space-y-1.5">
@@ -108,19 +118,22 @@ export function Field({ label, hint, error, id, children }: FieldProps & { id: s
       </label>
       {children}
       {error ? (
-        <p className="text-sm text-sos-600" role="alert">
+        <p id={`${id}-error`} className="flex items-start gap-1.5 text-sm text-sos-700" role="alert">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
           {error}
         </p>
       ) : hint ? (
-        <p className="text-sm text-ink-500">{hint}</p>
+        <p id={`${id}-hint`} className="text-sm text-ink-500">
+          {hint}
+        </p>
       ) : null}
     </div>
   );
 }
 
 const inputCls =
-  "w-full rounded-xl border border-ink-200 bg-white px-3.5 py-3 text-[16px] text-ink-900 placeholder:text-ink-400 " +
-  "transition focus:border-brand-500 focus:outline-none focus:ring-4 focus:ring-brand-500/15 disabled:bg-ink-50";
+  "min-h-12 w-full rounded-xl border border-ink-400 bg-white px-3.5 py-3 text-[16px] text-ink-900 placeholder:text-ink-500 " +
+  "transition focus:border-brand-700 focus:outline-none focus:ring-2 focus:ring-brand-700 disabled:bg-ink-50";
 
 export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement> & FieldProps>(function Input(
   { label, hint, error, className, id, ...rest },
@@ -130,7 +143,14 @@ export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputE
   const fid = id ?? autoId;
   return (
     <Field label={label} hint={hint} error={error} id={fid}>
-      <input ref={ref} id={fid} aria-invalid={!!error} className={cx(inputCls, error && "border-sos-400", className)} {...rest} />
+      <input
+        ref={ref}
+        id={fid}
+        aria-invalid={!!error}
+        className={cx(inputCls, error && "border-sos-700", className)}
+        {...rest}
+        aria-describedby={describedBy(fid, { hint, error }, rest["aria-describedby"])}
+      />
     </Field>
   );
 });
@@ -140,7 +160,13 @@ export function Textarea({ label, hint, error, className, id, ...rest }: Textare
   const fid = id ?? autoId;
   return (
     <Field label={label} hint={hint} error={error} id={fid}>
-      <textarea id={fid} aria-invalid={!!error} className={cx(inputCls, "min-h-[96px] resize-y", className)} {...rest} />
+      <textarea
+        id={fid}
+        aria-invalid={!!error}
+        className={cx(inputCls, "!min-h-[96px] resize-y", error && "border-sos-700", className)}
+        {...rest}
+        aria-describedby={describedBy(fid, { hint, error }, rest["aria-describedby"])}
+      />
     </Field>
   );
 }
@@ -158,7 +184,13 @@ export function Select({
   const fid = id ?? autoId;
   return (
     <Field label={label} hint={hint} error={error} id={fid}>
-      <select id={fid} className={cx(inputCls, "appearance-none bg-[length:16px] pr-10", className)} {...rest}>
+      <select
+        id={fid}
+        aria-invalid={!!error}
+        className={cx(inputCls, "appearance-none bg-[length:16px] pr-10", error && "border-sos-700", className)}
+        {...rest}
+        aria-describedby={describedBy(fid, { hint, error }, rest["aria-describedby"])}
+      >
         {children}
       </select>
     </Field>
@@ -195,14 +227,15 @@ export function Toggle({
         disabled={disabled}
         onClick={() => onChange(!checked)}
         className={cx(
-          "relative h-8 w-14 shrink-0 rounded-full transition-colors duration-200 disabled:opacity-50",
-          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-2",
-          checked ? "bg-brand-600" : "bg-ink-200",
+          // Le pseudo-élément étend la zone tactile à 48 px.
+          "relative h-8 w-14 shrink-0 rounded-full transition-colors duration-200 disabled:opacity-50 before:absolute before:inset-x-0 before:-inset-y-2 before:content-['']",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-700 focus-visible:ring-offset-2",
+          checked ? "bg-brand-700" : "bg-ink-400",
         )}
       >
         <span
           className={cx(
-            "absolute top-1 h-6 w-6 rounded-full bg-white shadow transition-transform duration-200",
+            "absolute left-0 top-1 h-6 w-6 rounded-full bg-white shadow transition-transform duration-200",
             checked ? "translate-x-7" : "translate-x-1",
           )}
         />
@@ -273,6 +306,9 @@ export function Alert({
 }
 
 // ---------- Modal (bottom sheet sur mobile, boîte centrée sur grand écran) ----------
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), audio[controls], [tabindex]:not([tabindex="-1"])';
+
 export function Modal({
   open,
   onClose,
@@ -288,32 +324,70 @@ export function Modal({
   footer?: ReactNode;
   wide?: boolean;
 }) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const openerRef = useRef<Element | null>(null);
+  const wasOpen = useRef(false);
+  // onClose est souvent recréé à chaque rendu : la ref évite de replacer le focus à chaque frappe.
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+
+  // Relevé pendant le rendu, avant qu'un champ en autoFocus ne prenne le focus.
+  if (open && !wasOpen.current) openerRef.current = document.activeElement;
+  wasOpen.current = open;
+
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const panel = panelRef.current;
+    if (panel && !panel.contains(document.activeElement)) panel.focus();
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") return closeRef.current();
+      if (e.key !== "Tab" || !panel) return;
+      const items = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.getClientRects().length > 0);
+      const first = items[0];
+      const last = items[items.length - 1];
+      const current = document.activeElement;
+      const outside = current === panel || !panel.contains(current);
+      if (e.shiftKey && (outside || current === first)) {
+        e.preventDefault();
+        last?.focus();
+      } else if (!e.shiftKey && (!panel.contains(current) || current === last)) {
+        e.preventDefault();
+        first?.focus();
+      }
+    };
     document.addEventListener("keydown", onKey);
     const prev = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
       document.removeEventListener("keydown", onKey);
       document.body.style.overflow = prev;
+      const opener = openerRef.current;
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-label={title}>
-      <div className="absolute inset-0 animate-fade-in bg-ink-900/50 backdrop-blur-[2px]" onClick={onClose} />
+      <div className="absolute inset-0 animate-fade-in bg-ink-900/50" onClick={onClose} />
       <div
+        ref={panelRef}
+        tabIndex={-1}
         className={cx(
-          "relative flex max-h-[92dvh] w-full flex-col rounded-t-3xl bg-white shadow-lift sm:rounded-3xl",
+          "relative flex max-h-[92dvh] w-full flex-col rounded-t-3xl bg-white shadow-lift focus:outline-none sm:rounded-3xl",
           "animate-slide-up sm:animate-scale-in",
           wide ? "sm:max-w-2xl" : "sm:max-w-lg",
         )}
       >
-        <div className="flex items-center justify-between border-b border-ink-100 px-5 py-4">
+        <div className="flex items-center justify-between gap-3 border-b border-ink-100 px-5 py-2.5">
           <h2 className="text-lg font-bold text-ink-900">{title}</h2>
-          <button onClick={onClose} className="rounded-full p-2 text-ink-500 transition hover:bg-ink-100" aria-label="Fermer">
+          <button
+            type="button"
+            onClick={onClose}
+            className="-mr-2 grid h-11 w-11 shrink-0 place-items-center rounded-full text-ink-500 transition hover:bg-ink-100"
+            aria-label="Fermer"
+          >
             <X className="h-5 w-5" />
           </button>
         </div>

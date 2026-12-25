@@ -49,15 +49,12 @@ function ActiveControlPill() {
     <Link
       to="/vigilance"
       className={cx(
-        "fixed left-1/2 z-40 flex -translate-x-1/2 animate-fade-up items-center gap-2 rounded-full px-4 py-2.5 text-sm font-bold text-white shadow-lift",
+        "fixed left-1/2 z-40 flex min-h-12 -translate-x-1/2 animate-fade-up items-center gap-2 whitespace-nowrap rounded-full px-4 py-2.5 text-sm font-bold text-white shadow-lift",
         "bottom-[calc(76px+env(safe-area-inset-bottom))] md:bottom-6",
-        v.sosId ? "bg-sos-600" : "bg-ink-900",
+        v.sosId ? "bg-sos-700" : "bg-ink-900",
       )}
     >
-      <span className="relative flex h-2.5 w-2.5">
-        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-sos-400 opacity-75" />
-        <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-sos-500" />
-      </span>
+      <span className={cx("h-2.5 w-2.5 animate-pulse rounded-full", v.sosId ? "bg-white" : "bg-sos-400")} aria-hidden />
       <Mic className="h-4 w-4" />
       {v.sosId ? "SOS en direct" : "Contrôle en cours"} · {formatDuration(now - (v.startedAt ?? now))}
     </Link>
@@ -69,9 +66,9 @@ export function Layout() {
   return (
     <div className="flex min-h-dvh flex-col bg-ink-50">
       <OfflineBanner />
-      <header className="sticky top-0 z-30 border-b border-ink-100 bg-white/85 pt-[env(safe-area-inset-top)] backdrop-blur-md">
+      <header className="sticky top-0 z-30 border-b border-ink-100 bg-white pt-[env(safe-area-inset-top)]">
         <div className="mx-auto flex h-14 max-w-5xl items-center justify-between px-4 sm:h-16 sm:px-6">
-          <Link to="/" aria-label="Accueil JASAM-ROUTE">
+          <Link to="/" aria-label="Accueil JASAM-ROUTE" className="flex min-h-12 items-center rounded-xl">
             <Logo />
           </Link>
           <nav className="hidden items-center gap-1 md:flex" aria-label="Navigation principale">
@@ -82,7 +79,7 @@ export function Layout() {
                 end={it.end}
                 className={({ isActive }) =>
                   cx(
-                    "flex items-center gap-2 rounded-xl px-3.5 py-2 text-sm font-semibold transition-colors",
+                    "flex min-h-11 items-center gap-2 rounded-xl px-3.5 py-2 text-sm font-semibold transition-colors",
                     isActive ? "bg-ink-900 text-white" : "text-ink-600 hover:bg-ink-100 hover:text-ink-900",
                   )
                 }
@@ -102,7 +99,7 @@ export function Layout() {
       </main>
 
       <nav
-        className="fixed inset-x-0 bottom-0 z-30 border-t border-ink-100 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md md:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 border-t border-ink-100 bg-white pb-[env(safe-area-inset-bottom)] md:hidden"
         aria-label="Navigation principale"
       >
         <div className="mx-auto flex max-w-md">
@@ -113,8 +110,8 @@ export function Layout() {
               end={it.end}
               className={({ isActive }) =>
                 cx(
-                  "flex flex-1 flex-col items-center gap-0.5 py-2.5 text-[11px] font-semibold transition-colors",
-                  isActive ? "text-ink-900" : "text-ink-400",
+                  "flex min-h-12 flex-1 flex-col items-center gap-0.5 rounded-lg py-2.5 text-xs font-semibold transition-colors focus-visible:-outline-offset-2",
+                  isActive ? "text-ink-900" : "text-ink-600",
                 )
               }
             >

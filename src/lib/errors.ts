@@ -28,6 +28,8 @@ export function humanError(err: unknown): string {
   if (name === "NotAllowedError") return "Accès au micro refusé. Autorisez le micro dans les réglages du navigateur.";
   if (name === "NotFoundError") return "Aucun micro détecté sur cet appareil.";
   if (name === "NotReadableError") return "Le micro est déjà utilisé par une autre application.";
+  if (name === "NotSupportedError")
+    return "Ce navigateur ne permet pas d'enregistrer. Utilisez Chrome (Android) ou Safari (iPhone, iOS 16.4+).";
   if (name === "FirebaseNotConfiguredError")
     return "Le serveur n'est pas encore configuré. La recherche hors ligne reste disponible.";
   if (err instanceof Error && err.message) {

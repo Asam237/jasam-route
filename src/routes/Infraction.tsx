@@ -29,8 +29,8 @@ export default function InfractionPage() {
         icon={<FileQuestion className="h-6 w-6" />}
         title="Infraction introuvable"
         action={
-          <Link to="/">
-            <Button>Rechercher une infraction</Button>
+          <Link to="/" className="inline-block rounded-xl">
+            <Button tabIndex={-1}>Rechercher une infraction</Button>
           </Link>
         }
       >
@@ -40,7 +40,7 @@ export default function InfractionPage() {
 
   return (
     <div className="mx-auto max-w-2xl">
-      <button onClick={back} className="mb-4 inline-flex items-center gap-1.5 rounded-lg py-1 pr-2 text-sm font-semibold text-ink-500 transition hover:text-ink-900">
+      <button type="button" onClick={back} className="mb-4 inline-flex min-h-11 items-center gap-1.5 rounded-lg pr-3 text-sm font-semibold text-ink-500 transition hover:text-ink-900">
         <ArrowLeft className="h-4 w-4" /> Retour
       </button>
       <div className="mb-5 rounded-2xl bg-white p-4 shadow-card">

@@ -37,3 +37,61 @@ export function verifyChain(links: ChainLink[], recomputed?: Map<number, string>
   });
   return problems;
 }
+
+/** Écart toléré entre deux segments : la boucle relance l'enregistreur entre deux fichiers. */
+export const GAP_TOLERANCE_MS = 5_000;
+
+export interface TimedSegment {
+  seq: number;
+  /** Heure du téléphone, en millisecondes. */
+  recordedAt: number;
+  durationMs: number;
+  interruptedBefore?: "reload";
+  interruptedAfter?: "reload";
+}
+
+export interface AudioGap {
+  /** null : coupure avant le premier segment disponible. */
+  afterSeq: number | null;
+  /** null : l'enregistrement n'a pas repris. */
+  beforeSeq: number | null;
+  fromMs: number | null;
+  toMs: number | null;
+  cause: "reload" | null;
+}
+
+/**
+ * Coupures de l'audio : marquées par le téléphone, ou déduites des heures entre deux segments
+ * consécutifs. Un segment absent relève de `verifyChain` et n'est pas compté ici.
+ * Les heures et les marques sont déclaratives : le hash ne les couvre pas.
+ */
+export function findGaps(segments: TimedSegment[], toleranceMs = GAP_TOLERANCE_MS): AudioGap[] {
+  const sorted = [...segments].sort((a, b) => a.seq - b.seq);
+  const gaps: AudioGap[] = [];
+  const end = (s: TimedSegment) => s.recordedAt + s.durationMs;
+
+  const first = sorted[0];
+  if (first?.interruptedBefore) {
+    gaps.push({ afterSeq: null, beforeSeq: first.seq, fromMs: null, toMs: first.recordedAt, cause: first.interruptedBefore });
+  }
+  sorted.forEach((prev, i) => {
+    const next = sorted[i + 1];
+    if (!next) {
+      if (prev.interruptedAfter) {
+        gaps.push({ afterSeq: prev.seq, beforeSeq: null, fromMs: end(prev), toMs: null, cause: prev.interruptedAfter });
+      }
+      return;
+    }
+    const cause = prev.interruptedAfter ?? next.interruptedBefore ?? null;
+    const late = next.seq === prev.seq + 1 && next.recordedAt - end(prev) > toleranceMs;
+    if (!cause && !late) return;
+    gaps.push({
+      afterSeq: prev.seq,
+      beforeSeq: next.seq,
+      fromMs: end(prev),
+      toMs: Math.max(end(prev), next.recordedAt),
+      cause,
+    });
+  });
+  return gaps;
+}

@@ -1,4 +1,4 @@
-import { clear, createStore, entries, set, update } from "idb-keyval";
+import { clear, createStore, del, entries, set, update } from "idb-keyval";
 import type { AuthorityKey } from "@/legal/authorities";
 
 /** Historique local des contrôles. Un contrôle sans SOS ne quitte jamais le téléphone. */
@@ -17,12 +17,26 @@ export async function addControl(e: ControlEntry) {
 }
 
 export async function patchControl(id: string, patch: Partial<ControlEntry>) {
-  if (store) await update<ControlEntry>(id, (c) => ({ ...(c as ControlEntry), ...patch }), store);
+  if (!store) return;
+  let missing = false;
+  await update<ControlEntry>(
+    id,
+    (c) => {
+      missing = !c;
+      return c ? { ...c, ...patch } : c!;
+    },
+    store,
+  );
+  // update() écrit même `undefined` : ne pas laisser d'entrée vide (historique effacé entre-temps).
+  if (missing) await del(id, store);
 }
 
 export async function listControls(): Promise<ControlEntry[]> {
   if (!store) return [];
-  return (await entries<string, ControlEntry>(store)).map(([, v]) => v).sort((a, b) => b.startedAt - a.startedAt);
+  return (await entries<string, ControlEntry>(store))
+    .map(([, v]) => v)
+    .filter(Boolean)
+    .sort((a, b) => b.startedAt - a.startedAt);
 }
 
 export async function clearControls() {

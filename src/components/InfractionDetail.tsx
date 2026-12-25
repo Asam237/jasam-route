@@ -14,7 +14,8 @@ function Block({
 }: {
   icon: React.ReactNode;
   title: string;
-  step: number;
+  /** Absent : pas de numéro d'étape (ordre réduit du contrôle). */
+  step?: number;
   children: React.ReactNode;
   dark?: boolean;
   delay?: number;
@@ -27,7 +28,9 @@ function Block({
       <header className="mb-4 flex items-center gap-3">
         <span className={cx("grid h-9 w-9 place-items-center rounded-xl", dark ? "bg-white/10 text-white" : "bg-ink-900 text-white")}>{icon}</span>
         <div>
-          <p className={cx("text-xs font-bold uppercase tracking-wider", dark ? "text-white/40" : "text-ink-400")}>Étape {step}</p>
+          {step !== undefined && (
+            <p className={cx("text-xs font-bold uppercase tracking-wider", dark ? "text-white/70" : "text-ink-500")}>Étape {step}</p>
+          )}
           <h2 className={cx("text-lg font-bold", dark ? "text-white" : "text-ink-900")}>{title}</h2>
         </div>
       </header>
@@ -59,7 +62,8 @@ function Permission({ allowed, label, detail, dark }: { allowed: boolean; label:
   );
 }
 
-export function InfractionDetail({ inf, dark }: { inf: ResolvedInfraction; dark?: boolean }) {
+/** `compact` : pendant un contrôle, la phrase à dire remonte juste sous les alertes. */
+export function InfractionDetail({ inf, dark, compact }: { inf: ResolvedInfraction; dark?: boolean; compact?: boolean }) {
   const [copied, setCopied] = useState(false);
   const muted = dark ? "text-white/60" : "text-ink-500";
 
@@ -72,6 +76,30 @@ export function InfractionDetail({ inf, dark }: { inf: ResolvedInfraction; dark?
       /* presse-papiers indisponible */
     }
   };
+
+  const say = (
+    <Block icon={<MessageSquareQuote className="h-5 w-5" />} title="Quoi dire" step={compact ? undefined : 3} dark={dark} delay={compact ? 40 : 120}>
+      <blockquote
+        className={cx(
+          "rounded-2xl border-l-4 p-4 text-lg font-semibold leading-relaxed",
+          dark ? "border-brand-400 bg-brand-400/10 text-white" : "border-brand-500 bg-brand-50 text-ink-900",
+        )}
+      >
+        « {inf.actionTerrain} »
+      </blockquote>
+      <button
+        type="button"
+        onClick={copy}
+        className={cx(
+          "mt-3 inline-flex min-h-11 items-center gap-1.5 rounded-lg px-3 text-sm font-semibold transition",
+          dark ? "text-white/70 hover:bg-white/10 focus-visible:outline-brand-400" : "text-ink-500 hover:bg-ink-100",
+        )}
+      >
+        {copied ? <Check className="h-4 w-4 text-brand-500" /> : <Copy className="h-4 w-4" />}
+        {copied ? "Copié" : "Copier la phrase"}
+      </button>
+    </Block>
+  );
 
   return (
     <div className="space-y-4">
@@ -86,7 +114,11 @@ export function InfractionDetail({ inf, dark }: { inf: ResolvedInfraction; dark?
             Classe {inf.classe}
           </Badge>
         </div>
-        <h1 className={cx("text-2xl font-extrabold leading-tight tracking-tight sm:text-3xl", dark ? "text-white" : "text-ink-900")}>
+        <h1
+          tabIndex={compact ? -1 : undefined}
+          // Le titre ne reçoit le focus que par programme, à l'ouverture de la fiche.
+          className={cx("text-2xl font-extrabold leading-tight tracking-tight focus-visible:outline-none sm:text-3xl", dark ? "text-white" : "text-ink-900")}
+        >
           {inf.libelle}
         </h1>
       </div>
@@ -108,7 +140,9 @@ export function InfractionDetail({ inf, dark }: { inf: ResolvedInfraction; dark?
         </Alert>
       )}
 
-      <Block icon={<BookOpen className="h-5 w-5" />} title="Ce que dit la loi" step={1} dark={dark} delay={40}>
+      {compact && say}
+
+      <Block icon={<BookOpen className="h-5 w-5" />} title="Ce que dit la loi" step={compact ? undefined : 1} dark={dark} delay={40}>
         <p className={cx("text-sm font-semibold", muted)}>Amende forfaitaire maximale</p>
         <p className={cx("mt-0.5 text-4xl font-extrabold tabular-nums tracking-tight", dark ? "text-brand-400" : "text-brand-700")}>
           {formatFcfa(inf.amendeForfaitaire)}
@@ -122,7 +156,7 @@ export function InfractionDetail({ inf, dark }: { inf: ResolvedInfraction; dark?
         </p>
       </Block>
 
-      <Block icon={<ShieldAlert className="h-5 w-5" />} title="Ce que l'agent peut faire" step={2} dark={dark} delay={80}>
+      <Block icon={<ShieldAlert className="h-5 w-5" />} title="Ce que l'agent peut faire" step={compact ? undefined : 2} dark={dark} delay={80}>
         <ul className="space-y-2.5">
           <Permission
             dark={dark}
@@ -155,27 +189,7 @@ export function InfractionDetail({ inf, dark }: { inf: ResolvedInfraction; dark?
         </p>
       </Block>
 
-      <Block icon={<MessageSquareQuote className="h-5 w-5" />} title="Quoi dire" step={3} dark={dark} delay={120}>
-        <blockquote
-          className={cx(
-            "rounded-2xl border-l-4 p-4 text-lg font-semibold leading-relaxed",
-            dark ? "border-brand-400 bg-brand-400/10 text-white" : "border-brand-500 bg-brand-50 text-ink-900",
-          )}
-        >
-          « {inf.actionTerrain} »
-        </blockquote>
-        <button
-          type="button"
-          onClick={copy}
-          className={cx(
-            "mt-3 inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-sm font-semibold transition",
-            dark ? "text-white/60 hover:bg-white/10" : "text-ink-500 hover:bg-ink-100",
-          )}
-        >
-          {copied ? <Check className="h-4 w-4 text-brand-500" /> : <Copy className="h-4 w-4" />}
-          {copied ? "Copié" : "Copier la phrase"}
-        </button>
-      </Block>
+      {!compact && say}
 
       <p className={cx("flex items-center justify-center gap-1.5 pt-1 text-center text-xs", muted)}>
         <CheckCircle2 className="h-3.5 w-3.5" /> Disponible hors ligne

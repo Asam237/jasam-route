@@ -5,19 +5,36 @@ import { ensureUser } from "@/lib/session";
 import { reportError } from "@/lib/errors";
 import {
   chunkDocId,
+  confirmPosition,
+  confirmSos,
   getPendingSos,
+  isAppending,
   listPendingChunks,
   listPendingSos,
   markChunkUploaded,
   patchSos,
   removeChunk,
-  removeSos,
+  removeSosIfDone,
   storagePathFor,
   type PendingChunk,
   type PendingSos,
 } from "@/audio/queue";
 
 export { processQueue as flushUploads };
+
+/*
+ * Deux boucles indépendantes : les documents (SOS, position), une par SOS pour qu'aucun n'attende
+ * un autre ; l'audio (fichiers, segments, fin du direct), un élément à la fois, SOS le plus récent d'abord.
+ *
+ * Aucune opération réseau n'est attendue sans limite. Une opération abandonnée peut aboutir plus tard :
+ * rien n'est marqué envoyé sans acquittement, et la reprise reconnaît ce qui existe déjà.
+ */
+const WRITE_TIMEOUT_MS = 20_000;
+const READ_TIMEOUT_MS = 15_000;
+const AUTH_TIMEOUT_MS = 20_000;
+/** Doublé à chaque nouvel essai d'un même fichier, pour les réseaux très lents. */
+const UPLOAD_TIMEOUT_MS = 60_000;
+const UPLOAD_TIMEOUT_MAX_MS = 240_000;
 
 const isDenied = (e: unknown) => {
   const code = (e as { code?: string })?.code;
@@ -34,17 +51,29 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+const currentUser = () => withTimeout(ensureUser(), AUTH_TIMEOUT_MS);
+
+/** Coupe aux longueurs de firestore.rules : un champ trop long ferait refuser tout le SOS. */
+function clip(value: string | undefined, max: number): string {
+  return String(value ?? "")
+    .slice(0, max)
+    .replace(/[\uD800-\uDBFF]$/, "");
+}
+
+const newestFirst = (list: PendingSos[]) => [...list].sort((a, b) => b.createdAtClient - a.createdAtClient);
+
 async function syncSosDoc(sos: PendingSos, uid: string) {
   const { db } = fb();
   const sosRef = doc(db, "sos_alerts", sos.sosId);
+  let onServer = sos.position;
   try {
     await withTimeout(
       setDoc(sosRef, {
         driverId: uid,
-        driverNom: sos.driverNom ?? "",
-        driverTelephone: sos.driverTelephone ?? "",
-        plaque: sos.plaque ?? "",
-        ville: sos.ville,
+        driverNom: clip(sos.driverNom, 80),
+        driverTelephone: clip(sos.driverTelephone, 20),
+        plaque: clip(sos.plaque, 16),
+        ville: clip(sos.ville, 40),
         authority: sos.authority,
         status: "open",
         lawyerId: null,
@@ -53,16 +82,21 @@ async function syncSosDoc(sos: PendingSos, uid: string) {
         createdAt: serverTimestamp(),
         clientCreatedAt: Timestamp.fromMillis(sos.createdAtClient),
       }),
-      20_000,
+      WRITE_TIMEOUT_MS,
     );
   } catch (err) {
     // Une tentative précédente a peut-être déjà réussi : le document existe alors déjà.
     if (!isDenied(err)) throw err;
-    const snap = await getDoc(sosRef);
-    if (!snap.exists() || snap.data().driverId !== uid) throw err;
+    const snap = await withTimeout(getDoc(sosRef), READ_TIMEOUT_MS);
+    if (!snap.exists() || snap.data().driverId !== uid || snap.metadata?.hasPendingWrites) throw err;
+    // Ce document-là ne contient pas forcément la position connue depuis.
+    const p = snap.data().position;
+    onServer = p ? { lat: p.latitude, lng: p.longitude, accuracy: snap.data().positionAccuracy } : null;
   }
-  await patchSos(sos.sosId, { synced: true, positionSynced: !!sos.position });
+  await confirmSos(sos.sosId, onServer);
 }
+
+const uploadAttempts = new Map<string, number>();
 
 async function uploadChunk(c: PendingChunk) {
   const { db, storage } = fb();
@@ -70,16 +104,22 @@ async function uploadChunk(c: PendingChunk) {
   const fileRef = ref(storage, path);
 
   if (!c.uploaded) {
+    const attempt = uploadAttempts.get(path) ?? 0;
+    uploadAttempts.set(path, attempt + 1);
     try {
-      await uploadBytes(fileRef, c.blob, {
-        contentType: c.mimeType.split(";")[0] || "audio/webm",
-        customMetadata: { sha256: c.sha256, seq: String(c.seq) },
-      });
+      await withTimeout(
+        uploadBytes(fileRef, c.blob, {
+          contentType: c.mimeType.split(";")[0] || "audio/webm",
+          customMetadata: { sha256: c.sha256, seq: String(c.seq) },
+        }),
+        Math.min(UPLOAD_TIMEOUT_MS * 2 ** attempt, UPLOAD_TIMEOUT_MAX_MS),
+      );
     } catch (err) {
       if (!isDenied(err)) throw err;
-      const meta = await getMetadata(fileRef);
+      const meta = await withTimeout(getMetadata(fileRef), READ_TIMEOUT_MS);
       if (meta.customMetadata?.sha256 !== c.sha256) throw err;
     }
+    uploadAttempts.delete(path);
     await markChunkUploaded(c);
   }
 
@@ -97,74 +137,148 @@ async function uploadChunk(c: PendingChunk) {
         mimeType: c.mimeType,
         durationMs: Math.round(c.durationMs),
       }),
-      20_000,
+      WRITE_TIMEOUT_MS,
     );
   } catch (err) {
     if (!isDenied(err)) throw err;
-    const snap = await getDoc(chunkRef);
-    if (!snap.exists() || snap.data().sha256 !== c.sha256) throw err;
+    const snap = await withTimeout(getDoc(chunkRef), READ_TIMEOUT_MS);
+    if (!snap.exists() || snap.data().sha256 !== c.sha256 || snap.metadata?.hasPendingWrites) throw err;
   }
   await removeChunk(c);
 }
 
-let running: Promise<void> | null = null;
-let retryTimer: ReturnType<typeof setTimeout> | undefined;
-let retryDelay = 5_000;
+// ---------- Boucles ----------
+/** Une seule exécution à la fois ; une demande reçue pendant l'exécution la fait repartir (rien n'est oublié). */
+class Loop {
+  current: Promise<void> | null = null;
+  private again = false;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private delay = 5_000;
 
-async function runOnce(): Promise<void> {
-  if (!navigator.onLine) return;
-  const pending = await listPendingSos();
-  if (pending.length === 0) return;
+  /** `pass` renvoie false si quelque chose reste à réessayer. */
+  constructor(private readonly pass: () => Promise<boolean>) {}
 
-  const user = await ensureUser();
-  const { db } = fb();
+  request(): Promise<void> {
+    this.again = true;
+    this.current ??= this.drain();
+    return this.current;
+  }
 
-  for (const listed of pending) {
-    if (!listed.synced) await syncSosDoc(listed, user.uid);
-
-    for (const chunk of await listPendingChunks(listed.sosId)) await uploadChunk(chunk);
-
-    // État à jour : le GPS ou la fin du direct ont pu arriver pendant l'envoi.
-    const sos = await getPendingSos(listed.sosId);
-    if (!sos) continue;
-    const sosRef = doc(db, "sos_alerts", sos.sosId);
-
-    if (sos.position && !sos.positionSynced) {
-      await updateDoc(sosRef, {
-        position: new GeoPoint(sos.position.lat, sos.position.lng),
-        positionAccuracy: sos.position.accuracy,
-      });
-      await patchSos(sos.sosId, { positionSynced: true });
-    }
-
-    if (sos.liveEnded) {
-      if (!sos.liveEndSynced) {
-        await updateDoc(sosRef, { liveEndedAt: serverTimestamp() });
-        await patchSos(sos.sosId, { liveEndSynced: true });
+  private async drain() {
+    let ok = true;
+    while (this.again) {
+      this.again = false;
+      try {
+        ok = await this.pass();
+      } catch (err) {
+        reportError(err, "upload queue");
+        ok = false;
       }
-      const left = await listPendingChunks(sos.sosId);
-      if (left.length === 0) await removeSos(sos.sosId);
+    }
+    this.current = null;
+    if (ok) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.delay = 5_000;
+    } else if (this.timer === undefined) {
+      this.timer = setTimeout(() => {
+        this.timer = undefined;
+        void this.request();
+      }, this.delay);
+      this.delay = Math.min(this.delay * 2, 60_000);
     }
   }
 }
 
-/** Envoie tout ce qui attend. Sans danger à appeler souvent : une seule exécution à la fois. */
-export function processQueue(): Promise<void> {
-  if (running) return running;
-  running = runOnce()
-    .then(() => {
-      retryDelay = 5_000;
-    })
-    .catch((err) => {
+async function documentsPass(sosId: string): Promise<boolean> {
+  let sos = await getPendingSos(sosId);
+  if (!sos || !navigator.onLine) return true;
+
+  if (!sos.synced) {
+    const user = await currentUser();
+    await syncSosDoc(sos, user.uid);
+    void audioLoop.request(); // l'audio ne pouvait pas partir avant le document
+  }
+
+  // État à jour : le GPS a pu arriver pendant la création.
+  sos = await getPendingSos(sosId);
+  if (!sos) return true;
+  if (sos.synced && sos.position && !sos.positionSynced) {
+    await currentUser();
+    const { db } = fb();
+    await withTimeout(
+      updateDoc(doc(db, "sos_alerts", sosId), {
+        position: new GeoPoint(sos.position.lat, sos.position.lng),
+        positionAccuracy: sos.position.accuracy,
+      }),
+      WRITE_TIMEOUT_MS,
+    );
+    await confirmPosition(sosId, sos.position);
+  }
+  await removeSosIfDone(sosId);
+  return true;
+}
+
+async function audioPass(): Promise<boolean> {
+  const failed = new Set<string>();
+  const handled = new Set<string>();
+  while (navigator.onLine) {
+    // Relu à chaque tour : un SOS plus récent ou un nouveau segment passe devant.
+    const list = newestFirst((await listPendingSos()).filter((s) => s.synced && !failed.has(s.sosId)));
+    const chunks = (await listPendingChunks()).filter((c) => !handled.has(`${c.sosId}:${c.seq}`));
+    const ending = list.find(
+      (s) =>
+        s.liveEnded &&
+        !s.liveEndSynced &&
+        !handled.has(s.sosId) &&
+        !isAppending(s.sosId) &&
+        !chunks.some((c) => c.sosId === s.sosId),
+    );
+    const next = list.map((s) => chunks.find((c) => c.sosId === s.sosId)).find((c) => c !== undefined);
+    const sosId = ending?.sosId ?? next?.sosId;
+    if (!sosId) break;
+
+    try {
+      await currentUser();
+      if (ending) {
+        const { db } = fb();
+        await withTimeout(updateDoc(doc(db, "sos_alerts", sosId), { liveEndedAt: serverTimestamp() }), WRITE_TIMEOUT_MS);
+        await patchSos(sosId, { liveEndSynced: true });
+        handled.add(sosId);
+      } else if (next) {
+        await uploadChunk(next);
+        handled.add(`${next.sosId}:${next.seq}`);
+      }
+    } catch (err) {
       reportError(err, "upload queue");
-      clearTimeout(retryTimer);
-      retryTimer = setTimeout(() => void processQueue(), retryDelay);
-      retryDelay = Math.min(retryDelay * 2, 60_000);
-    })
-    .finally(() => {
-      running = null;
-    });
-  return running;
+      failed.add(sosId); // les autres SOS continuent
+    }
+  }
+  for (const s of await listPendingSos()) await removeSosIfDone(s.sosId);
+  return failed.size === 0;
+}
+
+const audioLoop = new Loop(audioPass);
+const documentLoops = new Map<string, Loop>();
+
+function documentsFor(sosId: string): Loop {
+  let loop = documentLoops.get(sosId);
+  if (!loop) documentLoops.set(sosId, (loop = new Loop(() => documentsPass(sosId))));
+  return loop;
+}
+
+async function dispatch() {
+  if (!navigator.onLine) return;
+  const pending = await listPendingSos();
+  if (pending.length === 0) return;
+  const runs = newestFirst(pending).map((s) => documentsFor(s.sosId).request());
+  await Promise.all([...runs, audioLoop.request()]);
+  await audioLoop.current; // relancé par un SOS tout juste créé
+}
+
+/** Envoie tout ce qui attend. Sans danger à appeler souvent. */
+export function processQueue(): Promise<void> {
+  return dispatch().catch((err) => reportError(err, "upload queue"));
 }
 
 let installed = false;

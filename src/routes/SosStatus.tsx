@@ -1,94 +1,53 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { CloudOff, CloudUpload, Phone, MessageCircle, ShieldCheck, Siren, ArrowLeft } from "lucide-react";
+import { CloudOff, CloudUpload, Phone, MessageCircle, MicOff, ShieldCheck, Siren, ArrowLeft } from "lucide-react";
 import { useAuth } from "@/lib/auth";
-import { watchChunks, watchSos, closeSosAsDriver } from "@/lib/db";
-import type { SosAlert } from "@/lib/types";
-import { Timeline } from "@/components/Timeline";
+import { watchChunks, closeSosAsDriver } from "@/lib/db";
+import { Timeline, type Step } from "@/components/Timeline";
+import { SosState } from "@/components/SosState";
 import { Alert, Badge, Button, Card, EmptyState, Modal, Skeleton } from "@/components/ui";
 import { useToast } from "@/components/toast";
 import { humanError } from "@/lib/errors";
 import { formatTime, useOnline } from "@/lib/hooks";
-import { onQueueChange, queueStatus } from "@/audio/queue";
 import { telHref, waHref, formatPhone } from "@/lib/phone";
 import { useVigilance } from "@/sos/vigilance";
+import { useSosProgress } from "@/sos/useSosProgress";
 import { processQueue } from "@/sos/uploader";
 
 export default function SosStatus() {
   const { id = "" } = useParams();
-  const { ready, configured, user } = useAuth();
+  const { configured } = useAuth();
   const toast = useToast();
   const online = useOnline();
   const v = useVigilance();
-  const [sos, setSos] = useState<SosAlert | null | undefined>(undefined);
-  const [uploaded, setUploaded] = useState(0);
-  const [local, setLocal] = useState<{ total: number; pending: number; known: boolean } | null>(null);
-  const [error, setError] = useState<unknown>(null);
+  const { view, local, remote: sos, error } = useSosProgress(id);
+  const [uploaded, setUploaded] = useState<number | null>(null);
   const [confirmClose, setConfirmClose] = useState(false);
   const [closing, setClosing] = useState(false);
 
-  // File locale (segments pas encore envoyés)
+  const onServer = !!sos;
   useEffect(() => {
-    let alive = true;
-    const refresh = () => queueStatus(id).then((q) => alive && setLocal(q));
-    refresh();
-    const off = onQueueChange(refresh);
-    return () => {
-      alive = false;
-      off();
-    };
-  }, [id]);
-
-  useEffect(() => {
-    if (!configured || !user) return;
-    const offSos = watchSos(id, setSos, (e) => {
-      // Le document n'existe pas encore côté serveur (SOS hors ligne) : les règles refusent la lecture.
-      if ((e as { code?: string }).code === "permission-denied") setSos(null);
-      else setError(e);
-    });
-    return offSos;
-  }, [id, configured, user]);
-
-  useEffect(() => {
-    if (!sos) return;
-    return watchChunks(id, (c) => setUploaded(c.length), () => undefined);
-  }, [id, sos]);
+    setUploaded(null);
+    if (!onServer) return;
+    // Seuls les segments acquittés par le serveur sont « dans le dossier ».
+    return watchChunks(id, (c) => setUploaded(c.filter((x) => !x.hasPendingWrites).length), () => undefined, { metadata: true });
+  }, [id, onServer]);
 
   if (!configured) return <EmptyState icon={<CloudOff className="h-6 w-6" />} title="Serveur non configuré" />;
-  if (!ready || (user && sos === undefined && !error)) {
-    return (
-      <div className="mx-auto max-w-xl space-y-4">
-        <Skeleton className="h-8 w-48" />
-        <Skeleton className="h-64" />
-      </div>
-    );
-  }
 
-  const pendingLocal = local?.known ? local.pending : 0;
-  const liveHere = v.sosId === id;
-
-  if (error) {
-    return (
-      <EmptyState icon={<CloudOff className="h-6 w-6" />} title="Impossible de charger le SOS">
-        {humanError(error)}
-      </EmptyState>
-    );
-  }
-
-  if (!sos) {
-    if (local?.known) {
+  if (!view) {
+    if (error) {
       return (
-        <div className="mx-auto max-w-xl space-y-5">
-          <h1 className="text-2xl font-extrabold text-ink-900">SOS enregistré sur le téléphone</h1>
-          <Alert tone="warning" icon={<CloudOff className="h-5 w-5" />} title={online ? "Envoi en cours…" : "En attente de réseau"}>
-            {local.pending} segment{local.pending > 1 ? "s" : ""} audio prêt{local.pending > 1 ? "s" : ""}. L'envoi part automatiquement dès que le réseau
-            revient. Gardez l'app ouverte si possible.
-          </Alert>
-          {online && (
-            <Button variant="outline" onClick={() => void processQueue()}>
-              Réessayer maintenant
-            </Button>
-          )}
+        <EmptyState icon={<CloudOff className="h-6 w-6" />} title="Impossible de charger le SOS">
+          {humanError(error)}
+        </EmptyState>
+      );
+    }
+    if (local === undefined || sos === undefined) {
+      return (
+        <div className="mx-auto max-w-xl space-y-4" role="status" aria-label="Chargement">
+          <Skeleton className="h-8 w-48" />
+          <Skeleton className="h-64" />
         </div>
       );
     }
@@ -107,33 +66,60 @@ export default function SosStatus() {
     );
   }
 
-  const createdAt = sos.createdAt?.toDate();
-  const steps = [
-    { label: "SOS envoyé", detail: createdAt ? `à ${formatTime(createdAt)}` : "Envoi…", done: !!sos.createdAt },
+  const pendingLocal = local?.pending ?? 0;
+  const liveHere = v.sosId === id;
+  const closed = view.state === "closed";
+
+  // « Envoyé » repose sur l'acquittement du serveur, jamais sur la mise en file.
+  const acked = sos && !sos.hasPendingWrites ? sos : null;
+  const sent = !!local?.synced || !!acked?.createdAt;
+  const notified = !!sos?.notifiedAt && (sos.notifiedCount ?? 0) > 0;
+  const nobody = !!sos?.notifiedAt && sos.notifiedCount === 0;
+  const unconfirmed = view.state === "unconfirmed-alert";
+  const taken = !!sos?.takenAt || sos?.status === "taken";
+  const count = sos?.notifiedCount ?? 0;
+  const where = sos?.alertScope === "country" ? " dans tout le Cameroun" : sos?.alertScope === "city" && sos.ville ? ` à ${sos.ville}` : "";
+
+  const steps: Step[] = [
+    {
+      label: "SOS envoyé",
+      detail: sent ? (acked?.createdAt ? `à ${formatTime(acked.createdAt.toDate())}` : undefined) : online ? "Envoi en cours…" : "En attente de réseau",
+      done: sent,
+      current: !sent && !closed,
+    },
     {
       label: "Avocats alertés",
-      detail: sos.notifiedAt
-        ? `${sos.notifiedCount ?? 0} avocat${(sos.notifiedCount ?? 0) > 1 ? "s" : ""} disponible${(sos.notifiedCount ?? 0) > 1 ? "s" : ""} à ${sos.ville} · ${formatTime(sos.notifiedAt.toDate())}`
-        : "Recherche d'un avocat disponible…",
-      done: !!sos.notifiedAt,
-      current: !!sos.createdAt && !sos.notifiedAt,
+      detail: notified
+        ? `${count} avocat${count > 1 ? "s" : ""} alerté${count > 1 ? "s" : ""}${where} · ${formatTime(sos!.notifiedAt!.toDate())}`
+        : nobody
+          ? "Aucun avocat n'a été alerté"
+          : unconfirmed
+            ? "Alerte non confirmée"
+            : sent && !taken && !closed
+              ? "Recherche d'un avocat disponible…"
+              : undefined,
+      done: notified,
+      warning: nobody || unconfirmed,
+      current: view.state === "confirmed",
     },
     {
       label: "Un avocat a pris votre dossier",
-      detail: sos.takenAt ? `${sos.lawyerNom ?? "Avocat"} · ${formatTime(sos.takenAt.toDate())}` : undefined,
-      done: !!sos.takenAt,
-      current: !!sos.notifiedAt && !sos.takenAt,
+      detail: sos?.takenAt ? `${sos.lawyerNom || "Avocat"} · ${formatTime(sos.takenAt.toDate())}` : undefined,
+      done: taken,
+      current: view.state === "notified",
     },
     {
       label: "L'avocat écoute l'audio",
-      detail: sos.openedAt ? `Depuis ${formatTime(sos.openedAt.toDate())} · il va vous appeler` : undefined,
-      done: !!sos.openedAt,
-      current: !!sos.takenAt && !sos.openedAt,
+      detail: sos?.openedAt
+        ? `Depuis ${formatTime(sos.openedAt.toDate())} · ${sos.driverTelephone ? "il va vous appeler" : "votre numéro n'est pas dans le dossier"}`
+        : undefined,
+      done: !!sos?.openedAt,
+      current: taken && !sos?.openedAt && !closed,
     },
   ];
 
-  const tel = telHref(sos.lawyerTelephone);
-  const wa = waHref(sos.lawyerTelephone, "Bonjour Maître, je suis le conducteur du SOS JASAM-ROUTE.");
+  const tel = telHref(sos?.lawyerTelephone);
+  const wa = waHref(sos?.lawyerTelephone, "Bonjour Maître, je suis le conducteur du SOS JASAM-ROUTE.");
 
   const close = async () => {
     setClosing(true);
@@ -150,27 +136,37 @@ export default function SosStatus() {
 
   return (
     <div className="mx-auto max-w-xl space-y-5">
-      <Link to="/historique" className="inline-flex items-center gap-1.5 text-sm font-semibold text-ink-500 hover:text-ink-900">
-        <ArrowLeft className="h-4 w-4" /> Historique
+      <Link to="/historique" className="inline-flex min-h-11 items-center gap-1.5 text-sm font-semibold text-ink-500 hover:text-ink-900">
+        <ArrowLeft className="h-4 w-4" aria-hidden /> Historique
       </Link>
       <div className="flex animate-fade-up items-center justify-between gap-3">
         <h1 className="text-2xl font-extrabold tracking-tight text-ink-900">Suivi du SOS</h1>
-        {sos.status === "closed" ? <Badge>Clos</Badge> : <Badge tone="danger">En cours</Badge>}
+        {closed ? <Badge>Clos</Badge> : <Badge tone="danger">En cours</Badge>}
       </div>
 
-      {liveHere && (
-        <Link to="/vigilance" className="flex animate-fade-up items-center gap-3 rounded-2xl bg-sos-600 p-4 font-semibold text-white shadow-lift">
-          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-white" />
-          L'audio part en direct · revenir au contrôle
-        </Link>
+      {liveHere &&
+        (v.recorderState === "interrupted" || v.recorderState === "error" ? (
+          <Link to="/vigilance" className="flex items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 font-semibold text-amber-900" role="alert">
+            <MicOff className="h-5 w-5 shrink-0" aria-hidden />
+            {v.recorderState === "error" ? "Aucun son capté" : "Enregistrement interrompu"} · revenir au contrôle
+          </Link>
+        ) : (
+          <Link to="/vigilance" className="flex items-center gap-3 rounded-2xl bg-sos-700 p-4 font-semibold text-white shadow-lift">
+            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-white" aria-hidden />
+            Contrôle en cours · revenir au contrôle
+          </Link>
+        ))}
+
+      <SosState view={view} onRetry={online ? () => void processQueue() : undefined} />
+
+      {!!error && (
+        <Alert tone="danger" icon={<CloudOff className="h-5 w-5" />} title="Impossible de charger le SOS">
+          {humanError(error)}
+        </Alert>
       )}
 
-      <Card className="animate-fade-up p-5 sm:p-6" style={{ animationDelay: "40ms" }}>
-        <Timeline steps={steps} />
-      </Card>
-
-      {sos.lawyerTelephone && (
-        <Card className="animate-fade-up p-5" style={{ animationDelay: "80ms" }}>
+      {sos?.lawyerTelephone && (
+        <Card className="animate-fade-up p-5">
           <p className="text-sm font-semibold text-ink-500">Votre avocat</p>
           <p className="mt-0.5 text-lg font-bold text-ink-900">{sos.lawyerNom}</p>
           <p className="text-ink-500">{formatPhone(sos.lawyerTelephone)}</p>
@@ -193,12 +189,16 @@ export default function SosStatus() {
         </Card>
       )}
 
-      <Card className="animate-fade-up p-5" style={{ animationDelay: "120ms" }}>
+      <Card className="animate-fade-up p-5 sm:p-6">
+        <Timeline steps={steps} />
+      </Card>
+
+      <Card className="animate-fade-up p-5">
         <div className="flex items-start gap-3">
-          <CloudUpload className="mt-0.5 h-5 w-5 shrink-0 text-brand-600" />
+          <CloudUpload className="mt-0.5 h-5 w-5 shrink-0 text-brand-700" aria-hidden />
           <div>
             <p className="font-semibold text-ink-900">
-              {uploaded} segment{uploaded > 1 ? "s" : ""} audio dans le dossier
+              {uploaded === null ? "Audio du SOS" : `${uploaded} segment${uploaded > 1 ? "s" : ""} audio dans le dossier`}
             </p>
             <p className="text-sm text-ink-500">
               {pendingLocal > 0
@@ -210,11 +210,11 @@ export default function SosStatus() {
       </Card>
 
       <p className="flex items-start gap-2 px-1 text-sm text-ink-500">
-        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-brand-600" />
+        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-brand-700" aria-hidden />
         Seuls vous et l'avocat assigné pouvez écouter cet enregistrement.
       </p>
 
-      {sos.status !== "closed" && !liveHere && (
+      {sos && !closed && !liveHere && (
         <Button variant="ghost" className="text-ink-500" onClick={() => setConfirmClose(true)}>
           Clore ce SOS
         </Button>

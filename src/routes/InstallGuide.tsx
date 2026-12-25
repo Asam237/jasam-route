@@ -1,5 +1,6 @@
 import { Share, SquarePlus, CheckCircle2, MoreVertical, Download } from "lucide-react";
 import { Button, Card, PageHeader } from "@/components/ui";
+import { MicTest } from "@/components/MicTest";
 import { useInstall } from "@/lib/hooks";
 
 const IOS_STEPS = [
@@ -41,7 +42,7 @@ export default function InstallGuide() {
                     <s.icon className="h-6 w-6" />
                   </span>
                   <div>
-                    <p className="text-xs font-bold uppercase tracking-wider text-ink-400">Étape {i + 1}</p>
+                    <p className="text-xs font-bold uppercase tracking-wider text-ink-500">Étape {i + 1}</p>
                     <p className="font-bold text-ink-900">{s.title}</p>
                     <p className="text-sm text-ink-500">{s.text}</p>
                   </div>
@@ -52,6 +53,11 @@ export default function InstallGuide() {
           <p className="mt-6 text-center text-sm text-ink-500">Une fois installée, l'app fonctionne même sans réseau pour la recherche.</p>
         </>
       )}
+      <Card className="mt-6 p-5">
+        <h2 className="text-lg font-bold text-ink-900">Tester le micro</h2>
+        <p className="mb-4 mt-1 text-sm text-ink-500">Autorisez le micro maintenant, pas devant l'agent.</p>
+        <MicTest />
+      </Card>
     </div>
   );
 }
