@@ -5,8 +5,11 @@ import { App } from "./App";
 import { AuthProvider } from "./lib/auth";
 import { ToastProvider } from "./components/toast";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { resumeUploadsOnBoot } from "./sos/vigilance";
+import { recoverControlOnBoot, resumeUploadsOnBoot } from "./sos/vigilance";
 import "./index.css";
+
+// Un contrôle interrompu est recherché tout de suite, sans attendre Firebase.
+void recoverControlOnBoot();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

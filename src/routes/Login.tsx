@@ -2,13 +2,14 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
 import { Mail, MailCheck, ServerOff } from "lucide-react";
 import { useAuth } from "@/lib/auth";
-import { Button, Card, EmptyState, Input } from "@/components/ui";
-import { humanError } from "@/lib/errors";
+import { Alert, Button, Card, EmptyState, Input } from "@/components/ui";
+import { humanError, reportError } from "@/lib/errors";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 export default function Login() {
   const { configured, hasAccount, session } = useAuth();
+  const [waiting, setWaiting] = useState(false);
   const [params] = useSearchParams();
   const next = params.get("next") || "/profil";
   const [email, setEmail] = useState("");
@@ -24,6 +25,19 @@ export default function Login() {
       /* ignore */
     }
   }, [next]);
+
+  // Un changement de compte pendant un envoi laisserait l'audio bloqué sur le téléphone.
+  useEffect(() => {
+    if (!configured) return;
+    let alive = true;
+    session()
+      .then((s) => s.unsentData())
+      .then((u) => alive && setWaiting(u.segments + u.phones > 0))
+      .catch((e) => reportError(e, "unsent data"));
+    return () => {
+      alive = false;
+    };
+  }, [configured, session]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -80,6 +94,12 @@ export default function Login() {
           </div>
           <h1 className="text-2xl font-extrabold tracking-tight text-ink-900">Connexion</h1>
           <p className="mt-1 text-ink-500">Sans mot de passe : on vous envoie un lien par e-mail.</p>
+          {waiting && (
+            <Alert tone="warning" className="mt-4">
+              Des envois de votre SOS sont encore en attente sur ce téléphone. Si cette adresse a déjà un compte, vous changerez de compte et
+              ils pourraient ne plus partir. Attendez la fin de l'envoi.
+            </Alert>
+          )}
           <form onSubmit={send} className="mt-6 space-y-4" noValidate>
             <Input
               label="Adresse e-mail"

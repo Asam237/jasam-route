@@ -32,12 +32,13 @@ export function useSosProgress(sosId: string | null): SosProgress {
   const online = useOnline();
   const now = useNow(5000);
   const [localState, setLocal] = useState<{ id: string; value: SosLocal | null }>();
-  const [remoteState, setRemote] = useState<{ id: string; value: WatchedSos | null }>();
+  const [remoteState, setRemote] = useState<{ id: string; value: WatchedSos | null; releasedAt?: number }>();
   const [errorState, setError] = useState<{ id: string; value: unknown }>();
 
   const local = localState && localState.id === sosId ? localState.value : undefined;
   const remote = remoteState && remoteState.id === sosId ? remoteState.value : undefined;
   const error = errorState && errorState.id === sosId ? errorState.value : null;
+  const releasedAt = remoteState && remoteState.id === sosId ? remoteState.releasedAt : undefined;
 
   useEffect(() => {
     if (!sosId) return;
@@ -82,7 +83,13 @@ export function useSosProgress(sosId: string | null): SosProgress {
           sosId,
           (value) => {
             setError(undefined);
-            setRemote({ id: sosId, value });
+            // Remis à disposition et pas encore réalerté : on retient quand ce téléphone l'a vu.
+            const waitingAlert = value?.status === "open" && !!value.excludedLawyerIds?.length && !value.notifiedAt;
+            setRemote((s) => ({
+              id: sosId,
+              value,
+              releasedAt: waitingAlert ? ((s?.id === sosId ? s.releasedAt : undefined) ?? Date.now()) : undefined,
+            }));
           },
           fail,
           { metadata: true },
@@ -96,7 +103,7 @@ export function useSosProgress(sosId: string | null): SosProgress {
   }, [sosId, configured, uid, waiting]);
 
   return {
-    view: sosId ? deriveSosState({ local, remote, online, now }) : null,
+    view: sosId ? deriveSosState({ local, remote, online, now, releasedAt }) : null,
     local,
     // Sans utilisateur, aucune réponse ne viendra.
     remote: ready && !uid ? null : remote,

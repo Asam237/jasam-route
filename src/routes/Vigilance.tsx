@@ -1,7 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, CheckCircle2, EyeOff, Lock, Mic, MicOff, Radio } from "lucide-react";
-import { endVigilance, startVigilance, triggerSos, useVigilance } from "@/sos/vigilance";
+import { AlertTriangle, ArrowLeft, CheckCircle2, EyeOff, Lock, Mic, MicOff, Radio } from "lucide-react";
+import {
+  endVigilance,
+  resumeVigilance,
+  startVigilance,
+  triggerSos,
+  useVigilance,
+  type RecoveredControl,
+} from "@/sos/vigilance";
+import { formatClock } from "@/components/ControlBar";
 import { deriveSosState } from "@/sos/sosState";
 import { useSosProgress } from "@/sos/useSosProgress";
 import { AuthorityPicker, InfractionSearch } from "@/components/Search";
@@ -52,7 +60,96 @@ function useKeyboard() {
   return box;
 }
 
-function StartScreen() {
+const NOT_ERASED = "L'audio n'a pas pu être effacé de votre téléphone.";
+
+/** Message de fin sans SOS : « effacé » n'est affirmé que si c'est le cas. */
+export function endMessage(erased: boolean, recovered: boolean): string {
+  if (erased) return "Contrôle terminé. L'audio a été effacé.";
+  // Contrôle interrompu : il peut être tenu par un autre onglet, aucun nouvel essai n'est alors promis.
+  return recovered ? NOT_ERASED : `Contrôle terminé. ${NOT_ERASED} Un nouvel essai sera fait automatiquement.`;
+}
+
+/** La sauvegarde sur le téléphone ne fonctionne pas : ce qui est en mémoire serait perdu. */
+function KeepOpenWarning() {
+  return (
+    <p role="alert" className="mx-auto w-full max-w-xl shrink-0 px-4 pt-2">
+      <span className="block rounded-2xl bg-amber-400/15 p-3 text-sm font-bold text-amber-100">
+        Ne fermez pas l'application : la sauvegarde sur le téléphone est indisponible.
+      </span>
+    </p>
+  );
+}
+
+interface RecoveredViewProps {
+  recovered: RecoveredControl;
+  resuming: boolean;
+  /** SOS en cours d'enregistrement : la reprise attend. */
+  sending: boolean;
+  error: unknown;
+  /** Tout l'audio de la file est parti. */
+  audioSent: boolean;
+  onResume: () => void;
+}
+
+/** Contrôle interrompu (direction artistique §4.7). Rien n'enregistre tant que « Reprendre » n'est pas appuyé. */
+function RecoveredView({ recovered, resuming, sending, error, audioSent, onResume }: RecoveredViewProps) {
+  const { durationMs, lastSoundAt, sosId } = recovered;
+  const supported = isRecordingSupported();
+  const audio = durationMs >= 1000;
+  const message = !supported ? humanError({ name: "NotSupportedError" }) : !resuming && error ? micErrorMessage(error) : null;
+
+  return (
+    <div className="mx-auto max-w-xl space-y-4 px-5 py-4">
+      <h1 className="text-2xl font-extrabold leading-tight text-white">Enregistrement interrompu</h1>
+      <div className="space-y-1 text-[15px] text-white/70">
+        <p>L'application a été fermée ou rechargée.</p>
+        {audio ? (
+          <p className="font-semibold tabular-nums text-white">
+            Audio récupéré : {formatDuration(durationMs)}
+            {lastSoundAt !== null && `, jusqu'à ${formatClock(lastSoundAt)}`}
+          </p>
+        ) : lastSoundAt !== null ? (
+          <p className="font-semibold tabular-nums text-white">Dernier son à {formatClock(lastSoundAt)}</p>
+        ) : (
+          !sosId && <p>Aucun son n'a été retrouvé.</p>
+        )}
+        <p>Rien n'est capté depuis.</p>
+      </div>
+
+      {sosId && (
+        <p className="rounded-2xl bg-white/10 p-3 text-[15px] text-white">
+          Le SOS est déclenché, mais le micro est arrêté.
+          {(audio || lastSoundAt !== null) &&
+            (audioSent ? " L'audio capté avant a été envoyé." : " L'audio capté avant est conservé et sera envoyé.")}
+        </p>
+      )}
+
+      {message && (
+        <p role="alert" className="rounded-2xl bg-amber-400/15 p-4 text-sm text-amber-100">
+          {message}
+          {audio && !sosId && <span className="mt-1 block">L'audio récupéré est conservé.</span>}
+        </p>
+      )}
+
+      <Button
+        size="xl"
+        variant="brand"
+        dark
+        block
+        loading={resuming}
+        disabled={!supported || sending}
+        onClick={onResume}
+        icon={<Mic className="h-6 w-6" aria-hidden />}
+      >
+        {resuming ? "Démarrage…" : message && supported ? "Réessayer" : "Reprendre"}
+      </Button>
+
+      {!sosId && <p className="text-center text-sm text-white/70">Terminer efface l'audio récupéré.</p>}
+    </div>
+  );
+}
+
+function StartScreen({ lost }: { lost?: boolean }) {
   const navigate = useNavigate();
   const v = useVigilance();
   const [authority, setAuthority] = useAuthority();
@@ -98,6 +195,11 @@ function StartScreen() {
         </div>
       </div>
       <div className="shrink-0 space-y-3 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3">
+        {lost && (
+          <p role="alert" className="rounded-2xl bg-amber-400/15 p-4 text-sm text-amber-100">
+            L'audio n'a pas pu être récupéré.
+          </p>
+        )}
         {!supported ? (
           <p role="alert" className="rounded-2xl bg-amber-400/15 p-4 text-sm text-amber-100">
             Ce navigateur ne permet pas d'enregistrer. Utilisez Chrome (Android) ou Safari (iPhone, iOS 16.4+).
@@ -132,24 +234,20 @@ export default function Vigilance() {
   const [ending, setEnding] = useState(false);
   const [discreet, setDiscreet] = useState(false);
   const [failure, setFailure] = useState<{ error: unknown } | null>(null);
-  const progress = useSosProgress(v.sosId);
+  const { recovered } = v;
+  // Contrôle interrompu : l'identifiant du SOS n'est que dans `recovered`.
+  const sosId = v.sosId ?? recovered?.sosId ?? null;
+  const progress = useSosProgress(sosId);
+  /** Un contrôle interrompu a été proposé, puis a disparu sans reprise ni fin : on le dit. */
+  const hadRecovered = useRef(false);
+  if (recovered) hadRecovered.current = true;
+  else if (v.phase !== "idle") hadRecovered.current = false;
 
   const scroller = useRef<HTMLDivElement>(null);
   const fiche = useRef<HTMLDivElement>(null);
   const eye = useRef<HTMLButtonElement>(null);
   const origin = useRef<{ element: Element | null; scroll: number } | null>(null);
   const wasDiscreet = useRef(false);
-
-  // Empêche de quitter la page par erreur pendant l'enregistrement.
-  useEffect(() => {
-    if (v.phase === "idle") return;
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = "";
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [v.phase]);
 
   useEffect(() => {
     document.documentElement.style.backgroundColor = "#000";
@@ -190,10 +288,10 @@ export default function Vigilance() {
     wasDiscreet.current = discreet;
   }, [discreet]);
 
-  if (v.phase === "idle" || v.phase === "starting") {
+  if (!recovered && (v.phase === "idle" || v.phase === "starting")) {
     return (
       <div className="min-h-dvh bg-black">
-        <StartScreen />
+        <StartScreen lost={hadRecovered.current && !ending} />
       </div>
     );
   }
@@ -204,7 +302,7 @@ export default function Vigilance() {
   const silent = v.recorderState === "error";
   const recording = !paused && !silent;
   // Le SOS est enregistré dès que `sosId` existe, même avant la première lecture de la file.
-  const sos = v.sosId
+  const sos = sosId
     ? (progress.view ?? deriveSosState({ local: { synced: false, total: 0, pending: 0 }, online, now }))
     : null;
   const waiting = progress.local?.pending ?? 0;
@@ -223,14 +321,21 @@ export default function Vigilance() {
     }
   };
 
+  const onResume = () =>
+    void resumeVigilance().then(
+      () => navigator.vibrate?.(50),
+      () => undefined, // l'erreur est dans l'état de la session, affichée sur l'écran
+    );
+
   const onEnd = async () => {
+    const wasRecovered = !!recovered;
     setEnding(true);
     try {
-      const { sosId } = await endVigilance();
+      const { sosId, erased } = await endVigilance();
       setFailure(null);
       setOpenSlug(null);
       navigate(sosId ? `/sos/${sosId}` : "/", { replace: true });
-      if (!sosId) toast.info("Contrôle terminé. L'audio a été effacé.");
+      if (!sosId) toast[erased ? "info" : "error"](endMessage(erased, wasRecovered));
     } catch (err) {
       toast.error(humanError(err));
     } finally {
@@ -277,48 +382,71 @@ export default function Vigilance() {
         className={cx("fixed inset-0 flex-col bg-black text-white", discreet ? "hidden" : "flex")}
         style={keyboard ? { top: keyboard.top, height: keyboard.height, bottom: "auto" } : undefined}
       >
-        <header className="shrink-0 border-b border-white/10 pt-[env(safe-area-inset-top)]">
-          <div className="mx-auto flex min-h-14 max-w-xl items-center gap-2 px-4">
-            <p className="sr-only" role="status">
-              {recording ? "Enregistrement en cours" : ""}
-            </p>
-            {openSlug ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setOpenSlug(null)}
-                  className="flex min-h-12 items-center gap-1.5 rounded-lg pr-3 text-sm font-semibold text-white focus-visible:outline-brand-400"
-                >
-                  <ArrowLeft className="h-4 w-4" aria-hidden /> Retour
-                </button>
-                <span className="ml-auto">{indicator}</span>
-              </>
-            ) : (
-              <>
-                {indicator}
-                <div className="ml-auto flex items-center gap-2">
+        {recovered ? (
+          <header className="shrink-0 border-b border-white/10 pt-[env(safe-area-inset-top)]">
+            <div className="mx-auto flex min-h-14 max-w-xl items-center gap-2 px-4">
+              <button
+                type="button"
+                onClick={() => navigate("/")}
+                className="-ml-2 grid h-12 w-12 place-items-center rounded-full text-white/70 hover:bg-white/10 focus-visible:outline-brand-400"
+                aria-label="Accueil"
+              >
+                <ArrowLeft className="h-5 w-5" aria-hidden />
+              </button>
+              <span className="flex items-center gap-2 rounded-full bg-amber-400/15 px-3 py-1.5 text-sm font-bold text-amber-100">
+                <AlertTriangle className="h-4 w-4" aria-hidden /> INTERROMPU
+              </span>
+              <Button variant="ghost" dark className="ml-auto !text-white hover:!bg-white/10" onClick={() => setConfirmEnd(true)}>
+                Terminer
+              </Button>
+            </div>
+          </header>
+        ) : (
+          <header className="shrink-0 border-b border-white/10 pt-[env(safe-area-inset-top)]">
+            <div className="mx-auto flex min-h-14 max-w-xl items-center gap-2 px-4">
+              <p className="sr-only" role="status">
+                {recording ? "Enregistrement en cours" : ""}
+              </p>
+              {openSlug ? (
+                <>
                   <button
-                    ref={eye}
                     type="button"
-                    onClick={() => setDiscreet(true)}
-                    className="grid h-12 w-12 place-items-center rounded-full text-white/70 hover:bg-white/10 focus-visible:outline-brand-400"
-                    aria-label="Mode discret"
+                    onClick={() => setOpenSlug(null)}
+                    className="flex min-h-12 items-center gap-1.5 rounded-lg pr-3 text-sm font-semibold text-white focus-visible:outline-brand-400"
                   >
-                    <EyeOff className="h-5 w-5" aria-hidden />
+                    <ArrowLeft className="h-4 w-4" aria-hidden /> Retour
                   </button>
-                  <Button variant="ghost" dark className="!text-white hover:!bg-white/10" onClick={() => setConfirmEnd(true)}>
-                    Terminer
-                  </Button>
-                </div>
-              </>
-            )}
-          </div>
-          <p className="flex items-center justify-center gap-2 px-4 pb-2 text-center text-sm text-amber-100">
-            <Lock className="h-4 w-4 shrink-0" aria-hidden /> Ne verrouillez pas le téléphone
-          </p>
-        </header>
+                  <span className="ml-auto">{indicator}</span>
+                </>
+              ) : (
+                <>
+                  {indicator}
+                  <div className="ml-auto flex items-center gap-2">
+                    <button
+                      ref={eye}
+                      type="button"
+                      onClick={() => setDiscreet(true)}
+                      className="grid h-12 w-12 place-items-center rounded-full text-white/70 hover:bg-white/10 focus-visible:outline-brand-400"
+                      aria-label="Mode discret"
+                    >
+                      <EyeOff className="h-5 w-5" aria-hidden />
+                    </button>
+                    <Button variant="ghost" dark className="!text-white hover:!bg-white/10" onClick={() => setConfirmEnd(true)}>
+                      Terminer
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+            <p className="flex items-center justify-center gap-2 px-4 pb-2 text-center text-sm text-amber-100">
+              <Lock className="h-4 w-4 shrink-0" aria-hidden /> Ne verrouillez pas le téléphone
+            </p>
+          </header>
+        )}
 
-        {!recording && (
+        {v.protection === "off" && <KeepOpenWarning />}
+
+        {!recovered && !recording && (
           <div role="alert" className="mx-auto w-full max-w-xl shrink-0 px-4 pt-2">
             <div className="rounded-2xl bg-amber-400/15 p-3 text-amber-100">
               <p className="flex items-center gap-2 font-bold">
@@ -335,26 +463,39 @@ export default function Vigilance() {
         )}
 
         <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-          <div className={cx("mx-auto max-w-xl space-y-4 px-4", keyboard ? "py-2" : "py-4", openSlug && "hidden")}>
-            {!v.sosId && recording && !keyboard && (
-              <div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-white/10" aria-hidden>
-                  <div className="h-full rounded-full bg-brand-400" style={{ width: `${(buffered / BUFFER_MS) * 100}%` }} />
-                </div>
-                <p className="mt-2 text-sm tabular-nums text-white/70">
-                  {formatDuration(buffered)} en mémoire sur 05:00 · {online ? "en ligne" : "hors ligne"}
-                </p>
+          {recovered ? (
+            <RecoveredView
+              recovered={recovered}
+              resuming={v.phase === "starting"}
+              sending={v.phase === "sending"}
+              error={v.error}
+              audioSent={!!progress.local && progress.local.total > 0 && progress.local.pending === 0}
+              onResume={onResume}
+            />
+          ) : (
+            <>
+              <div className={cx("mx-auto max-w-xl space-y-4 px-4", keyboard ? "py-2" : "py-4", openSlug && "hidden")}>
+                {!v.sosId && recording && !keyboard && (
+                  <div>
+                    <div className="h-1.5 overflow-hidden rounded-full bg-white/10" aria-hidden>
+                      <div className="h-full rounded-full bg-brand-400" style={{ width: `${(buffered / BUFFER_MS) * 100}%` }} />
+                    </div>
+                    <p className="mt-2 text-sm tabular-nums text-white/70">
+                      {formatDuration(buffered)} en mémoire sur 05:00 · {online ? "en ligne" : "hors ligne"}
+                    </p>
+                  </div>
+                )}
+                <section className="space-y-3">
+                  <h2 className={cx("text-sm font-bold uppercase tracking-wider text-white/70", keyboard && "sr-only")}>Vérifier le motif</h2>
+                  <InfractionSearch dark authority={authority} onAuthorityChange={setAuthority} onSelect={openFiche} />
+                </section>
               </div>
-            )}
-            <section className="space-y-3">
-              <h2 className={cx("text-sm font-bold uppercase tracking-wider text-white/70", keyboard && "sr-only")}>Vérifier le motif</h2>
-              <InfractionSearch dark authority={authority} onAuthorityChange={setAuthority} onSelect={openFiche} />
-            </section>
-          </div>
-          {opened && (
-            <div ref={fiche} className="mx-auto max-w-xl px-4 py-4">
-              <InfractionDetail inf={enrich(opened, authority)} dark compact />
-            </div>
+              {opened && (
+                <div ref={fiche} className="mx-auto max-w-xl px-4 py-4">
+                  <InfractionDetail inf={enrich(opened, authority)} dark compact />
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -366,7 +507,7 @@ export default function Vigilance() {
           failedDetail={(failure?.error as Error | undefined)?.name === "FirebaseNotConfiguredError" ? humanError(failure!.error) : null}
           compact={!!keyboard}
           sos={sos}
-          followTo={v.sosId ? `/sos/${v.sosId}` : undefined}
+          followTo={sosId ? `/sos/${sosId}` : undefined}
         />
       </div>
 
@@ -387,7 +528,11 @@ export default function Vigilance() {
         }
       >
         <p className="text-ink-600">
-          {!v.sosId
+          {recovered
+            ? !sosId
+              ? "L'audio récupéré sera effacé de votre téléphone. Rien n'a été envoyé."
+              : "Le contrôle sera clos. L'audio capté avant la coupure reste joint au SOS."
+            : !v.sosId
             ? "L'enregistrement sera effacé de votre téléphone. Rien n'a été envoyé."
             : waiting > 0
               ? `L'enregistrement s'arrête. ${waiting > 1 ? `Les ${waiting} segments en attente seront envoyés` : "Le segment en attente sera envoyé"}${online ? "." : " au retour du réseau."}`

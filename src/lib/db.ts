@@ -21,7 +21,7 @@ import { getBlob, ref } from "firebase/storage";
 import { httpsCallable } from "firebase/functions";
 import { fb } from "./firebase";
 import { firebaseConfigured } from "./config";
-import { CITIES, type AudioChunkDoc, type Infraction, type LawyerProfile, type SosAlert, type UserProfile } from "./types";
+import { CITIES, type AudioChunkDoc, type BoardSos, type Infraction, type LawyerProfile, type SosAlert, type UserProfile } from "./types";
 import { ensureUser } from "./session";
 import {
   bindDriverInfo,
@@ -56,9 +56,13 @@ function writeConfirmation(uid: string, villeConfirmee: string) {
   updateDoc(doc(db(), "users", uid), { villeConfirmee }).catch((e) => reportError(e, "save villeConfirmee"));
 }
 
+/** `ville` absente : le conducteur n'a rien choisi, la ville existante et sa confirmation restent telles quelles. */
 export async function saveProfile(data: Pick<UserProfile, "nom" | "telephone" | "plaque" | "ville">, firstConsent: boolean) {
   const telephone = cleanTelephone(data.telephone ?? "");
-  const ville = cleanVille(data.ville ?? "");
+  const ville = data.ville === undefined ? undefined : cleanVille(data.ville);
+  // Une ville saisie plus tôt et jamais envoyée ne doit pas être déclarée synchronisée par cet envoi.
+  const before = readDriverInfo();
+  const villeWaiting = ville === undefined && !!before?.pending && before.ville !== null;
   // Sur le téléphone d'abord : le SOS dispose de la valeur même si le serveur est injoignable.
   saveDriverInfo({ telephone, ville }, firebaseConfigured ? fb().auth.currentUser?.uid : null);
   const savedAt = readDriverInfo()?.updatedAt;
@@ -69,14 +73,14 @@ export async function saveProfile(data: Pick<UserProfile, "nom" | "telephone" | 
     nom: (data.nom ?? "").trim().slice(0, 80),
     telephone,
     plaque: (data.plaque ?? "").trim().toUpperCase().slice(0, 16),
-    ville,
+    ...(ville !== undefined ? { ville } : {}),
     updatedAt: serverTimestamp(),
     ...(firstConsent ? { consentAt: serverTimestamp() } : {}),
   };
   const saved = setDoc(doc(db(), "users", user.uid), clean, { merge: true });
-  writeConfirmation(user.uid, ville);
+  if (ville !== undefined) writeConfirmation(user.uid, ville);
   await saved;
-  if (savedAt !== undefined) markDriverInfoSynced(savedAt);
+  if (savedAt !== undefined && !villeWaiting) markDriverInfoSynced(savedAt);
 }
 
 /** Copie la saisie locale en attente vers users/{uid}, si le consentement est enregistré. */
@@ -194,15 +198,60 @@ export async function updateLawyer(uid: string, patch: Partial<Pick<LawyerProfil
   await updateDoc(doc(db(), "lawyers", uid), patch);
 }
 
-export function watchOpenSos(ville: string, cb: (s: SosAlert[]) => void, onError?: OnError): Unsubscribe {
-  const q = query(
-    collection(db(), "sos_alerts"),
-    where("status", "==", "open"),
-    where("ville", "==", ville),
-    orderBy("createdAt", "desc"),
-    limit(30),
+// Tableau des SOS libres : `sos_board` seulement, jamais les documents SOS (données personnelles).
+export const BOARD_PAGE = 30;
+
+const toBoard = (d: { id: string; data: () => DocumentData }): BoardSos => ({ ...(d.data() as Omit<BoardSos, "id">), id: d.id });
+const createdMs = (s: BoardSos) => s.createdAt?.toMillis?.() ?? 0;
+
+/**
+ * SOS de la ville et sans ville, plus les alertes nationales, sans doublon. Deux écoutes : si l'une
+ * échoue, l'autre reste affichée. `hasMore` : une des deux a atteint la limite demandée.
+ */
+export function watchOpenSos(
+  ville: string,
+  size: number,
+  cb: (list: BoardSos[], hasMore: boolean) => void,
+  onError?: OnError,
+): Unsubscribe {
+  const board = collection(db(), "sos_board");
+  const queries = [
+    query(board, where("ville", "in", [...new Set([ville, ""])]), orderBy("createdAt", "desc"), limit(size)),
+    query(board, where("alertScope", "==", "country"), orderBy("createdAt", "desc"), limit(size)),
+  ];
+  /** undefined : pas encore de réponse ; null : écoute en échec. */
+  const results: (BoardSos[] | null | undefined)[] = queries.map(() => undefined);
+  const emit = () => {
+    if (results.includes(undefined) || results.every((r) => r === null)) return;
+    const byId = new Map(results.flatMap((r) => r ?? []).map((s) => [s.id, s]));
+    cb(
+      [...byId.values()].sort((a, b) => createdMs(b) - createdMs(a)),
+      results.some((r) => !!r && r.length >= size),
+    );
+  };
+  const stops = queries.map((q, i) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        results[i] = snap.docs.map(toBoard);
+        emit();
+      },
+      (e) => {
+        results[i] = null;
+        onError?.(e);
+        emit();
+      },
+    ),
   );
-  return onSnapshot(q, (snap) => cb(snap.docs.map(toSos)), (e) => onError?.(e));
+  return () => stops.forEach((stop) => stop());
+}
+
+export function watchBoardEntry(id: string, cb: (s: BoardSos | null) => void, onError?: OnError): Unsubscribe {
+  return onSnapshot(
+    doc(db(), "sos_board", id),
+    (snap) => cb(snap.exists() ? toBoard({ id: snap.id, data: () => snap.data() }) : null),
+    (e) => onError?.(e),
+  );
 }
 
 export function watchAssignedSos(uid: string, cb: (s: SosAlert[]) => void, onError?: OnError): Unsubscribe {
@@ -210,30 +259,61 @@ export function watchAssignedSos(uid: string, cb: (s: SosAlert[]) => void, onErr
   return onSnapshot(q, (snap) => cb(snap.docs.map(toSos)), (e) => onError?.(e));
 }
 
-/** « Je prends » : le premier avocat qui écrit gagne. */
-export async function takeSos(id: string, lawyer: { uid: string; nom: string; telephone: string }) {
+/**
+ * « Je prends » : écriture seule, la règle garantit que le premier gagne. La transaction la fait échouer
+ * hors ligne au lieu de la mettre en attente.
+ * `readFirst` : réservé à l'admin, qui peut lire le SOS et que les règles A laisseraient écraser une prise.
+ */
+export async function takeSos(
+  id: string,
+  lawyer: { uid: string; nom: string; telephone: string },
+  { readFirst = false }: { readFirst?: boolean } = {},
+) {
   const sosRef = doc(db(), "sos_alerts", id);
-  await runTransaction(db(), async (tx) => {
-    const snap = await tx.get(sosRef);
-    if (!snap.exists()) throw Object.assign(new Error("SOS introuvable"), { code: "not-found" });
-    const data = snap.data();
-    if (data.status !== "open" || data.lawyerId) throw Object.assign(new Error("Déjà pris"), { code: "already-taken" });
-    tx.update(sosRef, {
-      status: "taken",
-      lawyerId: lawyer.uid,
-      lawyerNom: lawyer.nom,
-      lawyerTelephone: lawyer.telephone,
-      takenAt: serverTimestamp(),
+  const taken = () => Object.assign(new Error("Déjà pris"), { code: "already-taken" });
+  try {
+    await runTransaction(db(), async (tx) => {
+      if (readFirst) {
+        const current = (await tx.get(sosRef)).data();
+        if (!current || current.status !== "open" || current.lawyerId) throw taken();
+      }
+      tx.update(sosRef, {
+        status: "taken",
+        lawyerId: lawyer.uid,
+        lawyerNom: lawyer.nom,
+        lawyerTelephone: lawyer.telephone,
+        takenAt: serverTimestamp(),
+      });
     });
-  });
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    // Refus de la règle : le SOS n'est plus libre (ou n'existe plus).
+    if (code === "permission-denied" || code === "not-found") throw taken();
+    throw err;
+  }
 }
 
 export async function markOpened(id: string) {
   await updateDoc(doc(db(), "sos_alerts", id), { openedAt: serverTimestamp() });
 }
 
-export async function saveNotes(id: string, notes: string) {
-  await updateDoc(doc(db(), "sos_alerts", id), { notes: notes.slice(0, 4000) });
+const noteRef = (sosId: string, uid: string) => doc(db(), "sos_alerts", sosId, "lawyer_notes", uid);
+
+/** `null` : aucune note rangée ici. Un cache vide ne permet pas de le savoir : rien n'est signalé. */
+export function watchLawyerNote(sosId: string, uid: string, cb: (text: string | null) => void, onError?: OnError): Unsubscribe {
+  return onSnapshot(
+    noteRef(sosId, uid),
+    { includeMetadataChanges: true },
+    (snap) => {
+      if (snap.exists()) cb(String(snap.data().text ?? ""));
+      else if (!snap.metadata.fromCache) cb(null);
+    },
+    (e) => onError?.(e),
+  );
+}
+
+export async function saveNotes(sosId: string, uid: string, notes: string) {
+  await setDoc(noteRef(sosId, uid), { text: notes.slice(0, 4000), updatedAt: serverTimestamp() });
 }
 
 export async function closeSosAsLawyer(id: string) {
@@ -306,6 +386,12 @@ function call<I, O>(name: string) {
 export const publishInfractions = call<void, { version: number; count: number }>("publishInfractions");
 export const verifyLawyer = call<{ uid: string; approve: boolean }, { ok: true }>("verifyLawyer");
 export const claimAdmin = call<void, { ok: true }>("claimAdmin");
+/** `released: false` : le SOS était déjà libre. */
+export const releaseSos = call<{ sosId: string }, { ok: true; released: boolean }>("releaseSos");
+/** `closed: false` : le SOS était déjà clos. */
+export const closeFalseSos = call<{ sosId: string }, { ok: true; closed: boolean }>("closeFalseSos");
+export const createTelegramLink = call<void, { code: string; expiresAt: number }>("createTelegramLink");
+export const unlinkTelegram = call<void, { ok: true }>("unlinkTelegram");
 const deleteRemoteAccount = call<void, { ok: true }>("deleteMyAccount");
 /** Après une suppression réussie, efface aussi les valeurs gardées sur le téléphone. */
 export async function deleteMyAccount(): Promise<{ ok: true }> {

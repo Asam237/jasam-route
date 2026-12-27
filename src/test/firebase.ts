@@ -17,6 +17,8 @@ export interface StoredFile {
 
 export class Backend {
   uid = "driver-1";
+  /** Clés que les règles déployées ne connaissent pas encore : la création est refusée. */
+  refusedKeys: string[] = [];
   readonly docs = new Map<string, Data>();
   readonly files = new Map<string, StoredFile>();
   /** Opérations tentées, sous la forme « setDoc sos_alerts/x ». */
@@ -91,7 +93,7 @@ export const firestoreModule = {
     const b = backend();
     await b.run("setDoc", path);
     const [, sosId, sub] = path.split("/");
-    if (b.docs.has(path)) throw denied();
+    if (b.docs.has(path) || b.refusedKeys.some((k) => k in data)) throw denied();
     if (sub ? !b.owns(sosId) : data.driverId !== b.uid) throw denied();
     b.docs.set(path, data);
     b.after("setDoc", path);
@@ -102,6 +104,7 @@ export const firestoreModule = {
     const current = b.docs.get(path);
     if (!current) throw firebaseError("not-found");
     if (current.driverId !== b.uid) throw denied();
+    if ("driverTelephone" in patch && current.status === "closed") throw denied();
     b.docs.set(path, { ...current, ...patch });
     b.after("updateDoc", path);
   },

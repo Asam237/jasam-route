@@ -81,6 +81,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let unsub: (() => void) | undefined;
     let unsubInfo: (() => void) | undefined;
     let cancelled = false;
+    let cancelRefresh: (() => void) | undefined;
     let latest: UserProfile | null = null;
     const sync = () =>
       void import("./db")
@@ -103,7 +104,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const at = p?.claimsUpdatedAt?.toMillis() ?? 0;
         const mismatch = (p?.role ?? "driver") !== roleRef.current;
         if (at !== lastClaimsAt.current && (mismatch || lastClaimsAt.current !== null)) {
-          s.refreshClaims().catch((e) => reportError(e, "refresh claims"));
+          cancelRefresh?.();
+          // Retrait d'un avocat : la session est révoquée, ses envois en attente passent d'abord.
+          if (roleRef.current === "lawyer" && (p?.role ?? "driver") === "driver") cancelRefresh = s.refreshClaimsWhenSent(uid);
+          else s.refreshClaims().catch((e) => reportError(e, "refresh claims"));
         }
         lastClaimsAt.current = at;
       });
@@ -112,6 +116,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       unsub?.();
       unsubInfo?.();
+      cancelRefresh?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.uid]);

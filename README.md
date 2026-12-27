@@ -2,7 +2,7 @@
 
 PWA pour les conducteurs camerounais : vérifier une infraction **hors ligne**, enregistrer le contrôle (boucle audio de 5 min), déclencher un **SOS** qui envoie l'audio haché et le GPS à un avocat partenaire alerté par **Telegram**.
 
-Spécifications : [`apps.md`](apps.md).
+Documentation complète : [`docs/documentation.md`](docs/documentation.md). Spécifications d'origine : [`apps.md`](apps.md).
 
 ## Stack
 
@@ -21,7 +21,6 @@ Sans configuration Firebase, l'app démarre quand même : la recherche, les fich
 Avec les émulateurs (Java requis) :
 
 ```bash
-npm i -g firebase-tools
 npm --prefix functions install
 npm run emulators              # Auth 9099, Firestore 8080, Storage 9199, Functions 5001, UI 4000
 # dans .env.local : VITE_USE_EMULATORS=true
@@ -32,6 +31,7 @@ npm run emulators              # Auth 9099, Firestore 8080, Storage 9199, Functi
 | `npm run dev` | serveur de développement |
 | `npm run build` | vérification TypeScript + build PWA dans `dist/` |
 | `npm test` | tests unitaires (recherche, compétences, chaîne de hash, téléphones) |
+| `npm run test:rules` | tests des règles Firestore et Storage, avec émulateurs (Java requis) |
 | `npm run icons` | régénère les icônes PNG depuis le logo |
 
 ## Mise en production
@@ -75,7 +75,7 @@ curl "https://api.telegram.org/bot<TOKEN>/setWebhook" \
 - Commande de build : `npm run build` · dossier de sortie : `dist`
 - Variables d'environnement : toutes les `VITE_*` de `.env.example`
 - `public/_redirects` (routes SPA) et `public/_headers` (sécurité, cache, `Permissions-Policy` micro/GPS) sont déjà fournis.
-- Recommandé : **App Check** avec reCAPTCHA Enterprise (`VITE_APPCHECK_SITE_KEY`), puis activer l'application d'App Check dans la console.
+- **Ne pas activer App Check** et laisser `VITE_APPCHECK_SITE_KEY` vide : il pourrait bloquer un SOS (`docs/securite.md`).
 
 ### 5. Premier administrateur
 

@@ -16,15 +16,22 @@ service firebase.storage {
         return firestore.get(/databases/(default)/documents/sos_alerts/$(sosId)).data;
       }
 
+      // `resource == null` : pour Storage, remplacer le contenu d'un fichier est aussi un `create`.
       allow create: if request.auth != null
+        && resource == null
         && sos().driverId == request.auth.uid
         && request.resource.size < 3 * 1024 * 1024
         && request.resource.contentType.matches('audio/.*');
 
+      // Conducteur du SOS, ou personne assignée : avocat encore validé, ou admin qui a pris le dossier.
+      // Au plus deux documents Firestore consultés (limite des règles Storage) : ne pas en ajouter.
       allow get: if request.auth != null && (
         sos().driverId == request.auth.uid
-        || sos().lawyerId == request.auth.uid
-        || request.auth.token.get('role', '') == 'admin'
+        || (sos().lawyerId == request.auth.uid && (
+          request.auth.token.get('role', '') == 'admin'
+          || (request.auth.token.get('role', '') == 'lawyer'
+              && firestore.get(/databases/(default)/documents/lawyers/$(request.auth.uid)).data.verifie == true)
+        ))
       );
 
       allow list, update, delete: if false;

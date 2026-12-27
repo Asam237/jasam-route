@@ -1,6 +1,7 @@
 import { Link } from "react-router-dom";
 import { AlertTriangle, CloudOff, Mic, MicOff, Siren, type LucideIcon } from "lucide-react";
 import { formatDuration } from "@/lib/hooks";
+import type { SosStateName } from "@/sos/sosState";
 import { cx } from "./ui";
 
 /** `sos-offline` : SOS non encore confirmé par le serveur, sans réseau. */
@@ -12,6 +13,31 @@ export interface ControlBarProps {
   elapsedMs?: number;
   to?: string;
   className?: string;
+}
+
+/**
+ * Un enregistrement tourne. Liste explicite : toute autre phase (dont `recovered`) n'en est pas une.
+ * Avec `recovered`, `sending` est un SOS envoyé sans micro : rien n'enregistre non plus.
+ */
+export function isControlRunning(phase: string, recovered?: unknown): boolean {
+  return !recovered && (phase === "recording" || phase === "sending" || phase === "live");
+}
+
+/** `null` : pas de barre. Sans son capté, l'alerte passe devant le SOS, sauf s'il attend encore le réseau. */
+export function controlBarStatus(
+  v: { phase: string; recorderState: string; sosId: string | null; recovered?: unknown },
+  sos: SosStateName | null | undefined,
+): ControlBarStatus | null {
+  if (v.phase === "recovered" || v.recovered) return "recovered";
+  if (!isControlRunning(v.phase)) return null;
+  if (v.sosId && sos === "local") return "sos-offline";
+  if (v.recorderState === "error" || v.recorderState === "interrupted") return "silent";
+  return v.sosId ? "sos" : "recording";
+}
+
+/** Heure sans les secondes : « 14:07 ». */
+export function formatClock(at: number): string {
+  return new Intl.DateTimeFormat("fr-FR", { hour: "2-digit", minute: "2-digit" }).format(at);
 }
 
 const dark = "text-white focus-visible:ring-brand-400";

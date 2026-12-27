@@ -30,6 +30,8 @@ export interface PendingSos {
   positionStatus?: PositionStatus;
   /** Horloge du téléphone au moment de l'acquittement du SOS. */
   confirmedAt?: number;
+  /** Compte sous lequel le SOS a été envoyé (ou tenté) : seul lui peut envoyer la suite. */
+  uid?: string;
 }
 
 export interface PendingChunk {
@@ -44,6 +46,8 @@ export interface PendingChunk {
   uploaded: boolean;
   /** Numéro du segment dans le contrôle : empêche de le mettre deux fois en file. */
   srcIdx?: number;
+  /** L'enregistrement a été coupé juste après ce segment. Déclaratif, hors du hash. */
+  interruptedAfter?: "reload";
 }
 
 export type QueueSegment = Segment & { idx?: number };
@@ -75,7 +79,7 @@ function bounded<T>(op: () => Promise<T>): Promise<T> {
 const warn = (err: unknown) => console.warn("[JASAM] stockage de la file", err);
 
 /** Table clé/valeur qui ne lève jamais : ce qu'IndexedDB refuse reste en mémoire. */
-function table<T>(dbName: string, storeName: string) {
+export function table<T>(dbName: string, storeName: string) {
   const store = hasIdb ? createStore(dbName, storeName) : undefined;
   /** Copie de ce que ce processus a écrit : sert si la relecture échoue. */
   const cache = new Map<string, T>();
@@ -114,6 +118,18 @@ function table<T>(dbName: string, storeName: string) {
         warn(err);
         unsaved.set(key, null);
       }
+    },
+    /** Retente ce qu'IndexedDB a refusé. `lock` évite d'écraser une écriture plus récente. */
+    async retry(lock: (key: string, fn: () => Promise<void>) => Promise<void>): Promise<boolean> {
+      for (const key of [...unsaved.keys()]) {
+        await lock(key, async () => {
+          const value = unsaved.get(key);
+          if (value === undefined) return;
+          if (value === null) await this.del(key);
+          else await this.set(key, value);
+        });
+      }
+      return unsaved.size === 0;
     },
     async entries(): Promise<[string, T][]> {
       let stored: [string, T][] = [];
@@ -275,6 +291,7 @@ export function enqueueSegments(sosId: string, segments: QueueSegment[]) {
           mimeType: seg.mimeType,
           uploaded: false,
           ...(seg.idx === undefined ? {} : { srcIdx: seg.idx }),
+          ...(seg.interruptedAfter ? { interruptedAfter: seg.interruptedAfter } : {}),
         };
         await chunkTable.set(chunkKey(sosId, chunk.seq), chunk);
         // L'état de la chaîne suit chaque segment, pas la série entière.
@@ -307,9 +324,10 @@ const samePosition = (a: Position, b: Position) =>
   !!a && !!b && a.lat === b.lat && a.lng === b.lng && a.accuracy === b.accuracy;
 
 /** Le document du SOS est sur le serveur ; `onServer` est la position qu'il contient. */
-export function confirmSos(sosId: string, onServer: Position) {
+export function confirmSos(sosId: string, onServer: Position, uid?: string) {
   return updateSos(sosId, (s) => ({
     ...s,
+    ...(uid ? { uid } : {}),
     synced: true,
     confirmedAt: s.confirmedAt ?? Date.now(),
     positionSynced: samePosition(s.position, onServer),
@@ -318,6 +336,16 @@ export function confirmSos(sosId: string, onServer: Position) {
 
 export function confirmPosition(sosId: string, sent: Position) {
   return updateSos(sosId, (s) => ({ ...s, positionSynced: samePosition(s.position, sent) }));
+}
+
+/**
+ * À appeler après avoir libéré de la place. Rend false si une partie de la file n'existe encore
+ * qu'en mémoire (perdue si l'application est fermée).
+ */
+export async function persistQueue(): Promise<boolean> {
+  const chunks = await chunkTable.retry((key, fn) => recordLock(key.slice(0, key.lastIndexOf(":")), fn));
+  const sos = await sosTable.retry((key, fn) => recordLock(key, fn));
+  return chunks && sos;
 }
 
 // ---------- Lecture ----------
@@ -372,7 +400,11 @@ export async function queueStatus(sosId: string): Promise<QueueStatus> {
 
 // ---------- Suppression après confirmation ----------
 export function markChunkUploaded(c: PendingChunk) {
-  return recordLock(c.sosId, () => chunkTable.set(chunkKey(c.sosId, c.seq), { ...c, uploaded: true }));
+  return recordLock(c.sosId, async () => {
+    const key = chunkKey(c.sosId, c.seq);
+    // Ne recrée pas un segment effacé entre-temps (purge du téléphone).
+    if (await chunkTable.get(key)) await chunkTable.set(key, { ...c, uploaded: true });
+  });
 }
 export async function removeChunk(c: PendingChunk) {
   await recordLock(c.sosId, async () => {
@@ -403,4 +435,15 @@ export async function removeSosIfDone(sosId: string) {
     return true;
   });
   if (removed) emit();
+}
+
+/** Suppression du compte : efface la file, sauf les SOS de `keep` et leur audio. */
+export async function clearQueue(keep: ReadonlySet<string> = new Set()) {
+  for (const s of await listPendingSos()) {
+    if (!keep.has(s.sosId)) await removeSos(s.sosId);
+  }
+  for (const c of await listPendingChunks()) {
+    if (!keep.has(c.sosId)) await recordLock(c.sosId, () => chunkTable.del(chunkKey(c.sosId, c.seq)));
+  }
+  emit();
 }

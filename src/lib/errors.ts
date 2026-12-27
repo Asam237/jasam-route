@@ -22,7 +22,7 @@ export function humanError(err: unknown): string {
     "not-found": "Élément introuvable.",
     "failed-precondition": "Opération impossible dans l'état actuel.",
     "functions/failed-precondition": "Opération impossible dans l'état actuel.",
-    "already-taken": "Un autre avocat a déjà pris ce SOS.",
+    "already-taken": "Vous ne pouvez pas prendre ce SOS : un autre avocat l'a pris ou il a été clos, ou bien ce dossier vous a été retiré et vous ne pouvez plus le reprendre.",
   };
   if (map[code]) return map[code];
   if (name === "NotAllowedError") return "Accès au micro refusé. Autorisez le micro dans les réglages du navigateur.";

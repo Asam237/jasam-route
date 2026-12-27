@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { verifyChain } from "@/audio/hash";
-import { freshPhone } from "@/test/app";
-import { stubBrowser } from "@/test/browser";
+import { freshPhone, reloadApp } from "@/test/app";
+import { fakeLocks, stubBrowser } from "@/test/browser";
 import { advance, gate, settle, START, until, useFakeClock } from "@/test/clock";
 import { resetBackend, type Backend } from "@/test/firebase";
 
@@ -62,7 +62,7 @@ describe("contrôle sans SOS", () => {
   it("à la fin : rien n'est envoyé ni mis en file, le micro est coupé", async () => {
     await vigilance.startVigilance();
     await record(3);
-    await expect(vigilance.endVigilance()).resolves.toEqual({ sosId: null });
+    await expect(vigilance.endVigilance()).resolves.toEqual({ sosId: null, erased: true });
     await advance(60_000);
     expect(state().phase).toBe("idle");
     expect(server.log).toEqual([]);
@@ -108,6 +108,7 @@ describe("SOS", () => {
     await vigilance.startVigilance();
     const sosId = await vigilance.triggerSos(null);
     await sent(sosId, 1);
+    await settle(); // l'horloge simulée ne doit pas avancer pendant une écriture IndexedDB
     await record(1);
     await sent(sosId, 2);
     await advance(5_000);
@@ -227,7 +228,7 @@ describe("arrêt du contrôle à chaque étape du déclenchement", () => {
     const trigger = vigilance.triggerSos(null);
     const end = vigilance.endVigilance();
     const sosId = await trigger;
-    await expect(end).resolves.toEqual({ sosId });
+    await expect(end).resolves.toEqual({ sosId, erased: true });
     await until(() => !!server.sos(sosId)?.liveEndedAt, "fin du direct", 3000);
     await expectClosed(sosId);
     // Les deux segments terminés et celui en cours à l'appui.
@@ -321,5 +322,423 @@ describe("ville, numéro et position", () => {
       positionSynced: false,
       confirmedAt: START,
     });
+  });
+});
+
+// ---------- Récupération après un rechargement ----------
+describe("contrôle interrompu", () => {
+  type Buffer = typeof import("@/audio/controlBuffer");
+  let buffer: Buffer;
+  let locks: ReturnType<typeof fakeLocks>;
+
+  async function load() {
+    vigilance = await import("./vigilance");
+    await import("./uploader");
+    queue = await import("@/audio/queue");
+    buffer = await import("@/audio/controlBuffer");
+  }
+
+  beforeEach(async () => {
+    locks = fakeLocks();
+    Object.assign(browser.navigator, { locks });
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    await load();
+  });
+
+  /** La page disparaît : mémoire, minuteries et verrous sont perdus, IndexedDB reste. */
+  async function reload() {
+    await settle();
+    // `clearAllTimers` remet aussi l'horloge simulée à la date réelle.
+    const now = Date.now();
+    reloadApp();
+    vi.setSystemTime(now);
+    locks.held.clear();
+    vi.restoreAllMocks();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    await load();
+  }
+
+  async function reopen() {
+    await reload();
+    await vigilance.recoverControlOnBoot();
+    await settle();
+  }
+
+  async function fragment(text: string) {
+    await advance(5_000);
+    browser.media.recorders.at(-1)!.emit(text);
+    await settle();
+  }
+
+  /** Deux segments terminés et 5 s du troisième, puis la page disparaît. */
+  async function interrupted() {
+    await vigilance.startVigilance("POLICE");
+    await record(2);
+    await fragment("frag");
+    return state().controlId!;
+  }
+  const AUDIO = ["segment-1", "segment-2", "frag"];
+
+  /** Bloque le hachage à partir du n-ième segment : la page sera perdue à cet endroit. */
+  function blockHashing(from = 1) {
+    const barrier = gate();
+    const read = Blob.prototype.arrayBuffer;
+    let calls = 0;
+    vi.spyOn(Blob.prototype, "arrayBuffer").mockImplementation(async function (this: Blob) {
+      if (++calls >= from) await barrier.wait;
+      return read.call(this);
+    });
+    return { reached: () => until(() => calls >= from, "hachage bloqué") };
+  }
+
+  const marks = (sosId: string) =>
+    server.chunks(sosId).map((c) => (c as { interruptedAfter?: string }).interruptedAfter ?? null);
+
+  async function expectAudio(sosId: string, audio: string[]) {
+    await sent(sosId, audio.length);
+    await settle();
+    expect(await serverAudio(sosId)).toEqual(audio);
+    expect(verifyChain(server.chunks(sosId))).toEqual([]);
+  }
+
+  it("est proposé à l'ouverture avec sa durée et l'heure du dernier son, sans rien faire d'autre", async () => {
+    const controlId = await interrupted();
+    await reopen();
+    expect(state()).toMatchObject({
+      phase: "recovered",
+      controlId,
+      sosId: null,
+      recovered: { controlId, sosId: null, durationMs: 65_000, lastSoundAt: START + 65_000, authority: "POLICE" },
+    });
+    await advance(10 * 60_000);
+    expect(state().phase).toBe("recovered");
+    expect(browser.media.streams).toHaveLength(1); // jamais de reprise automatique
+    expect(server.log).toEqual([]);
+  });
+
+  it("« Reprendre » : la numérotation continue et la coupure est marquée", async () => {
+    await interrupted();
+    await reopen();
+    await vigilance.resumeVigilance();
+    expect(state()).toMatchObject({ phase: "recording", startedAt: START, recovered: null });
+    expect(browser.media.streams).toHaveLength(2);
+    await record(1);
+    const sosId = await vigilance.triggerSos(null);
+    await expectAudio(sosId, [...AUDIO, "segment-3", "segment-4"]);
+    expect(marks(sosId)).toEqual([null, null, "reload", null, null]);
+  });
+
+  it("la mention de coupure survit à un second rechargement", async () => {
+    await interrupted();
+    await reopen();
+    await vigilance.resumeVigilance();
+    await record(1);
+    await reopen();
+    const sosId = await vigilance.triggerSos(null);
+    await expectAudio(sosId, [...AUDIO, "segment-3"]);
+    expect(marks(sosId)).toEqual([null, null, "reload", "reload"]);
+  });
+
+  it("micro refusé à la reprise : toujours proposé, et le SOS reste possible", async () => {
+    await interrupted();
+    await reopen();
+    browser.media.userMediaError = "NotAllowedError";
+    await expect(vigilance.resumeVigilance()).rejects.toMatchObject({ name: "NotAllowedError" });
+    expect(state()).toMatchObject({ phase: "recovered", error: { name: "NotAllowedError" } });
+    const sosId = await vigilance.triggerSos(null);
+    await expectAudio(sosId, AUDIO);
+  });
+
+  it("SOS sans reprendre : envoi sans micro, puis reprise sans doublon", async () => {
+    await interrupted();
+    await reopen();
+    const sosId = await vigilance.triggerSos(null);
+    await expect(vigilance.triggerSos(null)).resolves.toBe(sosId);
+    expect(state()).toMatchObject({ phase: "recovered", sosId: null, recovered: { sosId } });
+    expect(browser.media.streams).toHaveLength(1);
+    await expectAudio(sosId, AUDIO);
+    expect(marks(sosId)).toEqual([null, null, "reload"]);
+
+    await vigilance.resumeVigilance();
+    expect(state()).toMatchObject({ phase: "live", sosId });
+    await record(1);
+    await expectAudio(sosId, [...AUDIO, "segment-3"]);
+    await vigilance.endVigilance();
+    await until(() => !!server.sos(sosId)?.liveEndedAt, "fin du direct", 3000);
+    await expectAudio(sosId, [...AUDIO, "segment-3", "segment-4"]);
+  });
+
+  it("SOS appuyé pendant la demande du micro de la reprise : ni refusé ni doublé", async () => {
+    await interrupted();
+    await reopen();
+    const barrier = gate();
+    const ask = browser.media.getUserMedia;
+    browser.navigator.mediaDevices.getUserMedia = async () => {
+      await barrier.wait;
+      return ask();
+    };
+    const resumed = vigilance.resumeVigilance();
+    await settle();
+    const sosId = await vigilance.triggerSos(null);
+    await until(() => !!server.sos(sosId), "SOS envoyé");
+    barrier.open();
+    await resumed;
+    expect(state()).toMatchObject({ phase: "live", sosId });
+    await record(1);
+    await expectAudio(sosId, [...AUDIO, "segment-3"]);
+  });
+
+  it("audio illisible : le SOS part quand même", async () => {
+    await interrupted();
+    await reopen();
+    vi.spyOn(Blob.prototype, "arrayBuffer").mockRejectedValue(new Error("illisible"));
+    const sosId = await vigilance.triggerSos(null);
+    await until(() => !!server.sos(sosId), "SOS envoyé");
+  });
+
+  it("relecture impossible : l'audio gardé en mémoire est joint", async () => {
+    await interrupted();
+    await reopen();
+    const broken = vi.spyOn(IDBObjectStore.prototype, "getAllKeys").mockImplementationOnce(() => {
+      throw new Error("disque");
+    });
+    const sosId = await vigilance.triggerSos(null);
+    await expectAudio(sosId, AUDIO);
+    broken.mockRestore();
+  });
+
+  it("règles pas encore à jour : le segment part sans la mention", async () => {
+    server.refusedKeys = ["interruptedAfter"];
+    await interrupted();
+    await reopen();
+    const sosId = await vigilance.triggerSos(null);
+    await expectAudio(sosId, AUDIO);
+    expect(marks(sosId)).toEqual([null, null, null]);
+  });
+
+  describe("rechargement après un SOS", () => {
+    /** Vérifie que tout part seul, sans micro, puis que « Terminer » clôt sans doublon. */
+    async function expectResumedAlone(sosId: string, audio: string[]) {
+      await reopen();
+      await expectAudio(sosId, audio);
+      expect(state()).toMatchObject({ phase: "recovered", recovered: { sosId } });
+      expect(browser.media.streams).toHaveLength(1);
+      await reopen();
+      await expectAudio(sosId, audio);
+      await expect(vigilance.endVigilance()).resolves.toEqual({ sosId, erased: true });
+      await until(() => !!server.sos(sosId)?.liveEndedAt, "fin du direct", 3000);
+      await expectAudio(sosId, audio);
+      expect(state().phase).toBe("idle");
+    }
+
+    async function preparing() {
+      await vigilance.startVigilance();
+      await record(2);
+      await fragment("frag");
+    }
+
+    it("pendant la coupe du segment en cours", async () => {
+      await preparing();
+      browser.media.stopBehaviour = "silent";
+      void vigilance.triggerSos(null);
+      await until(async () => (await queue.listPendingSos()).length === 1, "SOS en file");
+      const [{ sosId }] = await queue.listPendingSos();
+      await expectResumedAlone(sosId, AUDIO);
+      expect(marks(sosId)).toEqual([null, null, "reload"]);
+    });
+
+    it.each([1, 2, 3])("pendant la mise en file du segment %i", async (n) => {
+      await preparing();
+      const block = blockHashing(n);
+      void vigilance.triggerSos(null);
+      await block.reached();
+      await settle();
+      const [{ sosId }] = await queue.listPendingSos();
+      await expectResumedAlone(sosId, ["segment-1", "segment-2", "fragsegment-3"].map((a) => a));
+    });
+
+    it("après la mise en file, hors ligne, plus de 24 heures plus tard", async () => {
+      browser.goOffline();
+      await preparing();
+      const sosId = await vigilance.triggerSos(null);
+      await settle();
+      await fragment("suite");
+      await reload();
+      vi.setSystemTime(START + 30 * 3_600_000);
+      await vigilance.recoverControlOnBoot();
+      await settle();
+      expect(state()).toMatchObject({ phase: "recovered", recovered: { sosId } });
+      browser.goOnline();
+      await vigilance.resumeVigilance();
+      await record(1);
+      await expectAudio(sosId, ["segment-1", "segment-2", "fragsegment-3", "suite", "segment-4"]);
+      expect(marks(sosId)[3]).toBe("reload");
+    });
+
+    it("pendant « Terminer », avant la fin de la mise en file : tout part, rien n'est proposé", async () => {
+      await preparing();
+      const block = blockHashing();
+      void vigilance.triggerSos(null);
+      await block.reached();
+      await vigilance.endVigilance();
+      const [{ sosId }] = await queue.listPendingSos();
+      await reopen();
+      await until(() => !!server.sos(sosId)?.liveEndedAt, "fin du direct", 3000);
+      expect((await serverAudio(sosId)).slice(0, 3)).toEqual(["segment-1", "segment-2", "fragsegment-3"]);
+      expect(verifyChain(server.chunks(sosId))).toEqual([]);
+      expect(state().phase).toBe("idle");
+      expect(await buffer.recoverControls()).toEqual([]);
+    });
+  });
+
+  describe("effacement", () => {
+    const nothingLeft = async () => {
+      await reopen();
+      expect(state().phase).toBe("idle");
+      expect(await buffer.recoverControls()).toEqual([]);
+    };
+
+    it("fin sans SOS avec une écriture en cours", async () => {
+      await vigilance.startVigilance();
+      await record(2);
+      await advance(5_000);
+      browser.media.recorders.at(-1)!.emit("frag");
+      await expect(vigilance.endVigilance()).resolves.toEqual({ sosId: null, erased: true });
+      await nothingLeft();
+    });
+
+    it("« Terminer » sur un contrôle interrompu", async () => {
+      await interrupted();
+      await reopen();
+      await expect(vigilance.endVigilance()).resolves.toEqual({ sosId: null, erased: true });
+      expect(state().phase).toBe("idle");
+      await nothingLeft();
+    });
+
+    it("échec : signalé, puis terminé à l'ouverture suivante", async () => {
+      await vigilance.startVigilance();
+      await record(1);
+      vi.spyOn(IDBObjectStore.prototype, "delete").mockImplementation(() => {
+        throw new Error("disque");
+      });
+      await expect(vigilance.endVigilance()).resolves.toEqual({ sosId: null, erased: false });
+      await nothingLeft();
+    });
+
+    it("sans SOS, l'audio n'est plus proposé après 24 heures, application ouverte", async () => {
+      await interrupted();
+      await reopen();
+      vi.setSystemTime(START + 25 * 3_600_000);
+      await advance(60_000);
+      await until(() => state().phase === "idle", "audio expiré");
+    });
+
+    it("un nouveau contrôle n'efface pas l'ancien, proposé de nouveau ensuite", async () => {
+      const first = await interrupted();
+      await reopen();
+      await vigilance.startVigilance();
+      expect(state()).toMatchObject({ phase: "recording", recovered: null });
+      await record(1);
+      await vigilance.endVigilance();
+      await until(() => state().phase === "recovered", "ancien proposé");
+      expect(state().recovered).toMatchObject({ controlId: first, durationMs: 65_000 });
+    });
+  });
+
+  describe("plusieurs onglets", () => {
+    /** Second onglet : modules neufs, même base et mêmes verrous. */
+    async function secondTab() {
+      vi.resetModules();
+      const tab = await import("./vigilance");
+      await tab.recoverControlOnBoot();
+      await settle();
+      return tab;
+    }
+
+    it("un contrôle actif ailleurs n'est pas proposé, même après le nouvel essai", async () => {
+      await interrupted();
+      const tab = await secondTab();
+      await advance(2_000);
+      expect(tab.useVigilance().phase).toBe("idle");
+      expect(state().phase).toBe("recording");
+      expect(await buffer.readControl(state().controlId!)).not.toBeNull();
+    });
+
+    it("verrou encore tenu juste après un rechargement : nouvel essai après 1 s", async () => {
+      const controlId = await interrupted();
+      await reload();
+      locks.held.add(`jasam-control:${controlId}`);
+      await vigilance.recoverControlOnBoot();
+      expect(state().phase).toBe("idle");
+      locks.held.clear();
+      await advance(1_000);
+      await until(() => state().phase === "recovered", "proposé");
+    });
+
+    it("repris dans un onglet : l'autre ne reprend pas et n'efface rien", async () => {
+      await interrupted();
+      await reopen();
+      const tab = await secondTab();
+      expect(tab.useVigilance().phase).toBe("recovered");
+      await vigilance.resumeVigilance();
+      await expect(tab.endVigilance()).resolves.toEqual({ sosId: null, erased: false });
+      expect(await buffer.readControl(state().controlId!)).not.toBeNull();
+      await tab.resumeVigilance();
+      await settle();
+      expect(tab.useVigilance().phase).toBe("idle");
+      expect(browser.media.streams).toHaveLength(2);
+    });
+
+    it("sans Web Locks : supposé actif pendant 20 s", async () => {
+      await interrupted();
+      Object.assign(browser.navigator, { locks: undefined });
+      await reopen();
+      expect(state().phase).toBe("idle");
+      await advance(20_000);
+      await until(() => state().phase === "recovered", "proposé");
+    });
+  });
+
+  describe("stockage en panne", () => {
+    it("quota plein : signalé, l'enregistrement et le SOS continuent", async () => {
+      vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(() => {
+        throw new DOMException("plein", "QuotaExceededError");
+      });
+      await vigilance.startVigilance();
+      await record(1);
+      expect(state()).toMatchObject({ phase: "recording", protection: "off" });
+      const sosId = await vigilance.triggerSos(null);
+      await expectAudio(sosId, ["segment-1", "segment-2"]);
+      expect(state().protection).toBe("off");
+    });
+
+    it("IndexedDB absent : démarrage, SOS et fin fonctionnent", async () => {
+      vi.stubGlobal("indexedDB", undefined);
+      vi.resetModules();
+      await load();
+      await vigilance.recoverControlOnBoot();
+      await vigilance.startVigilance();
+      await record(1);
+      expect(state()).toMatchObject({ phase: "recording", protection: "off" });
+      const sosId = await vigilance.triggerSos(null);
+      await expectAudio(sosId, ["segment-1", "segment-2"]);
+      await expect(vigilance.endVigilance()).resolves.toEqual({ sosId, erased: true });
+    });
+  });
+
+  it("avertit avant fermeture seulement quand un enregistrement tourne", async () => {
+    const warns = () => {
+      const e = new Event("beforeunload", { cancelable: true });
+      // Dans Node, `returnValue` n'est pas inscriptible comme sur BeforeUnloadEvent.
+      Object.defineProperty(e, "returnValue", { writable: true, value: true });
+      window.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    expect(warns()).toBe(false);
+    await vigilance.startVigilance();
+    expect(warns()).toBe(true);
+    await vigilance.endVigilance();
+    expect(warns()).toBe(false);
   });
 });

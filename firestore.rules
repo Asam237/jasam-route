@@ -10,18 +10,23 @@ service cloud.firestore {
     function claimRole() { return signedIn() ? request.auth.token.get('role', 'driver') : ''; }
     function isAdmin() { return claimRole() == 'admin'; }
     function isLawyer() { return claimRole() == 'lawyer'; }
+    function lawyerDoc() { return get(/databases/$(database)/documents/lawyers/$(uid())).data; }
+    // Rôle du jeton ET validation actuelle : un retrait prend effet sans attendre l'expiration du jeton.
+    function isActiveLawyer() { return isLawyer() && lawyerDoc().verifie == true; }
     function changedKeys() { return request.resource.data.diff(resource.data).affectedKeys(); }
     function str(v, max) { return v is string && v.size() <= max; }
     function optStr(data, key, max) { return !(key in data) || str(data[key], max); }
 
     // ---------- Profils ----------
     function validUser(d) {
-      return d.keys().hasOnly(['nom', 'telephone', 'plaque', 'ville', 'consentAt', 'updatedAt', 'role', 'claimsUpdatedAt'])
-        && optStr(d, 'nom', 80) && optStr(d, 'telephone', 20) && optStr(d, 'plaque', 16) && optStr(d, 'ville', 40);
+      return d.keys().hasOnly(['nom', 'telephone', 'plaque', 'ville', 'villeConfirmee', 'consentAt', 'updatedAt', 'role', 'claimsUpdatedAt'])
+        && optStr(d, 'nom', 80) && optStr(d, 'telephone', 20) && optStr(d, 'plaque', 16) && optStr(d, 'ville', 40)
+        && optStr(d, 'villeConfirmee', 40);
     }
 
     match /users/{userId} {
-      allow read: if signedIn() && (uid() == userId || isAdmin());
+      // L'admin ne lit pas les profils des conducteurs (Q5).
+      allow read: if signedIn() && uid() == userId;
       allow create: if signedIn() && uid() == userId
         && validUser(request.resource.data)
         && !('role' in request.resource.data) && !('claimsUpdatedAt' in request.resource.data);
@@ -46,10 +51,13 @@ service cloud.firestore {
         && request.resource.data.verifie == false
         && request.resource.data.disponible == false
         && request.resource.data.createdAt == request.time
-        && !('telegramChatId' in request.resource.data);
+        && request.resource.data.keys().hasOnly(['nom', 'telephone', 'ville', 'barreau', 'verifie', 'disponible', 'createdAt'])
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+      // Nom et numéro au barreau : vérifiés par l'équipe, non modifiables par l'intéressé.
       allow update: if signedIn() && uid() == lawyerId
         && validLawyer(request.resource.data)
-        && changedKeys().hasOnly(['nom', 'telephone', 'ville', 'barreau', 'disponible', 'telegramLinkCode'])
+        && changedKeys().hasOnly(['telephone', 'ville', 'disponible', 'telegramLinkCode'])
+        && request.resource.data.get('telegramLinkCode', 'AAAAAAAAAAAAAAAA').matches('[A-Za-z0-9]{16,64}')
         && (request.resource.data.disponible == false || resource.data.verifie == true);
       allow update, delete: if isAdmin();
     }
@@ -72,11 +80,28 @@ service cloud.firestore {
               'notifiedAt', 'notifiedCount', 'takenAt', 'openedAt', 'closedAt', 'liveEndedAt', 'notes'];
     }
 
+    // Tableau des SOS sans donnée personnelle, tenu par les Cloud Functions.
+    match /sos_board/{sosId} {
+      allow read: if isAdmin() || isActiveLawyer();
+      allow write: if false;
+    }
+
     match /sos_alerts/{sosId} {
+      // Notes : lisibles et modifiables par leur seul auteur, assigné au dossier.
+      match /lawyer_notes/{lawyerId} {
+        function sos() { return get(/databases/$(database)/documents/sos_alerts/$(sosId)).data; }
+        allow read: if isActiveLawyer() && uid() == lawyerId && sos().lawyerId == uid();
+        allow create, update: if isActiveLawyer() && uid() == lawyerId && sos().lawyerId == uid()
+          && request.resource.data.keys().hasOnly(['text', 'updatedAt'])
+          && str(request.resource.data.text, 4000)
+          && request.resource.data.updatedAt == request.time;
+      }
+
+      // Version A : un avocat validé lit encore les SOS ouverts (retiré en version B, docs/securite.md §4.3).
       allow read: if signedIn() && (
         resource.data.driverId == uid()
         || isAdmin()
-        || (isLawyer() && (resource.data.lawyerId == uid() || resource.data.status == 'open'))
+        || (isActiveLawyer() && (resource.data.lawyerId == uid() || resource.data.status == 'open'))
       );
 
       allow create: if signedIn()
@@ -95,18 +120,31 @@ service cloud.firestore {
         && changedKeys().hasOnly(['position', 'positionAccuracy', 'liveEndedAt', 'status', 'closedAt'])
         && (request.resource.data.status == resource.data.status || request.resource.data.status == 'closed');
 
-      // Un avocat prend un SOS libre (le premier qui écrit gagne : transaction côté client).
-      allow update: if isLawyer()
+      // Le conducteur ajoute ou corrige son numéro tant que le dossier n'est pas clos (Q6).
+      allow update: if signedIn() && resource.data.driverId == uid()
+        && resource.data.status != 'closed'
+        && changedKeys().hasOnly(['driverTelephone'])
+        && request.resource.data.driverTelephone is string
+        && request.resource.data.driverTelephone.matches('[+]?[0-9]{8,15}');
+
+      // Un avocat prend un SOS libre (le premier qui écrit gagne : transaction côté client),
+      // sous l'identité de sa fiche.
+      allow update: if isActiveLawyer()
         && resource.data.status == 'open' && resource.data.lawyerId == null
+        // Avocat écarté de ce SOS (D2). Champ écrit par le serveur seul : ne pas l'ajouter aux listes de clés.
+        && !(uid() in resource.data.get('excludedLawyerIds', []))
         && request.resource.data.status == 'taken'
         && request.resource.data.lawyerId == uid()
         && request.resource.data.takenAt == request.time
-        && changedKeys().hasOnly(['status', 'lawyerId', 'lawyerNom', 'lawyerTelephone', 'takenAt']);
+        && changedKeys().hasOnly(['status', 'lawyerId', 'lawyerNom', 'lawyerTelephone', 'takenAt'])
+        && request.resource.data.lawyerNom == lawyerDoc().nom
+        && request.resource.data.lawyerTelephone == lawyerDoc().telephone;
 
-      // L'avocat assigné suit le dossier.
-      allow update: if isLawyer() && resource.data.lawyerId == uid()
+      // L'avocat assigné suit le dossier. Clore est définitif : `closed` ne redevient jamais `taken`.
+      allow update: if isActiveLawyer() && resource.data.lawyerId == uid()
         && changedKeys().hasOnly(['openedAt', 'status', 'closedAt', 'notes'])
-        && request.resource.data.status in ['taken', 'closed']
+        && (request.resource.data.status == resource.data.status
+            || (resource.data.status == 'taken' && request.resource.data.status == 'closed'))
         && optStr(request.resource.data, 'notes', 4000);
 
       allow update: if isAdmin();
@@ -116,10 +154,15 @@ service cloud.firestore {
       match /chunks/{chunkId} {
         function parent() { return get(/databases/$(database)/documents/sos_alerts/$(sosId)).data; }
 
-        allow read: if signedIn() && (parent().driverId == uid() || parent().lawyerId == uid() || isAdmin());
+        // Conducteur du SOS, ou personne assignée : avocat encore validé, ou admin qui a pris le dossier (Q3, Q4).
+        allow read: if signedIn() && (parent().driverId == uid()
+          || (parent().lawyerId == uid() && (isAdmin() || isActiveLawyer())));
         allow create: if signedIn() && parent().driverId == uid()
           && request.resource.data.keys().hasOnly(['seq', 'storagePath', 'sha256', 'prevSha256', 'recordedAt',
-                                                   'uploadedAt', 'size', 'mimeType', 'durationMs'])
+                                                   'uploadedAt', 'size', 'mimeType', 'durationMs',
+                                                   'interruptedAfter', 'interruptedBefore'])
+          && request.resource.data.get('interruptedAfter', 'reload') == 'reload'
+          && request.resource.data.get('interruptedBefore', 'reload') == 'reload'
           && request.resource.data.seq is int
           && request.resource.data.storagePath.matches('audio/' + sosId + '/[0-9]+\\.[a-z0-9]+')
           && request.resource.data.sha256.matches('[0-9a-f]{64}')

@@ -1,15 +1,26 @@
 import { initializeApp } from "firebase-admin/app";
-import { FieldValue, getFirestore } from "firebase-admin/firestore";
+import { FieldValue, getFirestore, type DocumentReference } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
 import { getStorage } from "firebase-admin/storage";
 import { setGlobalOptions, logger } from "firebase-functions/v2";
-import { onDocumentCreated } from "firebase-functions/v2/firestore";
+import { onDocumentCreated, onDocumentUpdated, onDocumentWritten } from "firebase-functions/v2/firestore";
+import { onSchedule } from "firebase-functions/v2/scheduler";
 import { HttpsError, onCall, onRequest, type CallableRequest } from "firebase-functions/v2/https";
 import { defineSecret, defineString } from "firebase-functions/params";
 import { sendTelegram } from "./telegram.js";
 import { runSosAlert } from "./sosAlert.js";
-import { knownCity } from "./audience.js";
 import { sanitizeInfraction } from "./infractions.js";
+import { backfillBoard, handleSosWrite } from "./board.js";
+import { errorCode, guard, requireDocId } from "./guard.js";
+import { approveLawyer, rejectLawyer } from "./verification.js";
+import { closeFalseSos as closeAsFalse, releaseSos as release, runRealert, wasReleased } from "./release.js";
+import { alertDeps } from "./alertDeps.js";
+import { deleteAccount } from "./account.js";
+import { lostApproval, releaseDossiers } from "./retirement.js";
+import { runWatch } from "./watch.js";
+import { WATCH_SCHEDULE } from "./limits.js";
+import { createLinkCode, parseUpdate, registerClientCode, secretMatches, unlinkTelegram as unlink } from "./telegramLink.js";
+import { answerTelegram } from "./telegramReply.js";
 
 initializeApp();
 const db = getFirestore();
@@ -44,6 +55,9 @@ async function setRole(uid: string, role: Role) {
   await db.doc(`users/${uid}`).set({ role, claimsUpdatedAt: FieldValue.serverTimestamp() }, { merge: true });
 }
 
+/** L'identifiant du SOS est créé sur le téléphone : il est encodé avant d'entrer dans le lien. */
+const dossierUrl = (sosId: string) => `${APP_URL.value()}/avocat/dossier/${encodeURIComponent(sosId)}`;
+
 // ---------------------------------------------------------------------------
 // SOS : alerte Telegram des avocats disponibles de la ville, puis de tout le Cameroun
 // ---------------------------------------------------------------------------
@@ -53,79 +67,141 @@ export const sosNotify = onDocumentCreated(
   async (event) => {
     const snap = event.data;
     if (!snap) return;
-    const token = TELEGRAM_BOT_TOKEN.value();
-    const adminChat = ADMIN_TELEGRAM_CHAT_ID.value();
-    // L'identifiant est créé sur le téléphone : il est encodé avant d'entrer dans le lien.
-    const url = `${APP_URL.value()}/avocat/dossier/${encodeURIComponent(snap.id)}`;
-
-    const result = await runSosAlert(snap.data(), {
-      readSos: async () => (await snap.ref.get()).data(),
-      findLawyers: async (city) => {
-        let query = db.collection("lawyers").where("verifie", "==", true).where("disponible", "==", true);
-        if (city) query = query.where("ville", "==", city);
-        return (await query.get()).docs.map((d) => ({ id: d.id, telegramChatId: d.get("telegramChatId") }));
-      },
-      send: (chatId, message) => sendTelegram(token, chatId, message, { text: "Ouvrir le dossier", url }),
-      sendAdmin: adminChat ? (message) => sendTelegram(token, adminChat, message, { text: "Voir", url }) : undefined,
-      writeCountryScope: async () => {
-        await snap.ref.update({ alertScope: "country" });
-      },
-      writeResult: async (alertScope, notifiedCount) => {
-        await snap.ref.update({ alertScope, notifiedAt: FieldValue.serverTimestamp(), notifiedCount });
-      },
-      logError: (message, detail) => logger.warn(message, { sosId: snap.id, detail: String(detail) }),
-    });
-
+    const result = await runSosAlert(snap.data(), sosAlertDeps(snap.ref));
     if (result) logger.info("SOS notified", { sosId: snap.id, ...result });
   },
 );
+
+/** Relance après une remise à disposition : `sosNotify` ne réagit qu'à la création. */
+export const sosRealert = onDocumentUpdated(
+  { document: "sos_alerts/{sosId}", secrets: [TELEGRAM_BOT_TOKEN], retry: true, timeoutSeconds: 120 },
+  async (event) => {
+    const before = event.data?.before.data();
+    const after = event.data?.after.data();
+    if (!event.data || !after || !wasReleased(before, after)) return;
+    const result = await runRealert(after, sosAlertDeps(event.data.after.ref));
+    if (result) logger.info("SOS notified again", { sosId: event.params.sosId, ...result });
+  },
+);
+
+const sosAlertDeps = (ref: DocumentReference) =>
+  alertDeps(db, ref, {
+    token: TELEGRAM_BOT_TOKEN.value(),
+    adminChat: ADMIN_TELEGRAM_CHAT_ID.value(),
+    url: dossierUrl(ref.id),
+    logError: (message, detail) => logger.warn(message, { sosId: ref.id, detail: String(detail) }),
+  });
+
+// ---------------------------------------------------------------------------
+// SOS : tableau sans donnée personnelle, trace des prises (ne précède jamais l'alerte)
+// ---------------------------------------------------------------------------
+
+export const sosBoardSync = onDocumentWritten({ document: "sos_alerts/{sosId}", retry: true }, async (event) => {
+  const sosId = event.params.sosId;
+  try {
+    await handleSosWrite(
+      db,
+      { sosId, before: event.data?.before.data(), after: event.data?.after.data() },
+      { logError: (message, detail) => logger.warn(message, { sosId, code: errorCode(detail) }) },
+    );
+  } catch (e) {
+    throw new Error(`sos_board sync failed (${errorCode(e)})`); // livré à nouveau
+  }
+});
+
+/** Dossiers sans réponse et afflux de SOS. Planifiée : rien n'est ajouté sur le chemin d'un SOS. */
+export const sosWatch = onSchedule(
+  { schedule: WATCH_SCHEDULE, secrets: [TELEGRAM_BOT_TOKEN], maxInstances: 1, timeoutSeconds: 120 },
+  async () => {
+    const adminChat = ADMIN_TELEGRAM_CHAT_ID.value();
+    await runWatch(db, {
+      alertTeam: adminChat
+        ? (message, sosId) =>
+            sendTelegram(TELEGRAM_BOT_TOKEN.value(), adminChat, message, { text: "Voir", url: sosId ? dossierUrl(sosId) : APP_URL.value() })
+        : undefined,
+      logError: (message, detail) => logger.warn(message, { code: errorCode(detail) }),
+    });
+  },
+);
+
+/** À lancer une fois après le déploiement : fiches des SOS déjà ouverts. */
+export const rebuildSosBoard = onCall({ timeoutSeconds: 540 }, async (req) => {
+  requireAdmin(req);
+  return guard("rebuildSosBoard", async () => {
+    const result = await backfillBoard(db);
+    logger.info("sos_board rebuilt", result);
+    return result;
+  });
+});
+
+/** Conducteur du SOS, avocat assigné ou admin : remettre un dossier pris à disposition. */
+export const releaseSos = onCall<{ sosId?: unknown }>(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Connexion requise.");
+  const { uid, token } = req.auth;
+  const sosId = requireDocId(req.data?.sosId);
+  return guard("releaseSos", async () => {
+    const result = await release(db, sosId, { kind: "user", uid, role: token.role });
+    logger.info("SOS release", { sosId, ...result });
+    return { ok: true as const, ...result };
+  });
+});
+
+export const closeFalseSos = onCall<{ sosId?: unknown }>(async (req) => {
+  const adminUid = requireAdmin(req);
+  const sosId = requireDocId(req.data?.sosId);
+  return guard("closeFalseSos", async () => {
+    const result = await closeAsFalse(db, sosId, adminUid);
+    logger.info("False SOS closed", { sosId, by: adminUid, ...result });
+    return { ok: true as const, ...result };
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Webhook Telegram : un avocat relie son compte via /start <code>
 // ---------------------------------------------------------------------------
 
 export const telegramWebhook = onRequest({ secrets: [TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET], cors: false }, async (req, res) => {
-  if (req.method !== "POST" || req.get("X-Telegram-Bot-Api-Secret-Token") !== TELEGRAM_WEBHOOK_SECRET.value()) {
+  if (req.method !== "POST" || !secretMatches(req.get("X-Telegram-Bot-Api-Secret-Token"), TELEGRAM_WEBHOOK_SECRET.value())) {
     res.status(403).send("forbidden");
     return;
   }
-  const msg = req.body?.message;
-  const chatId = msg?.chat?.id;
-  const text: string = typeof msg?.text === "string" ? msg.text.trim() : "";
-  const token = TELEGRAM_BOT_TOKEN.value();
-
   try {
-    if (chatId && text.startsWith("/start")) {
-      const code = text.split(/\s+/)[1] ?? "";
-      if (!/^[A-Za-z0-9]{16,64}$/.test(code)) {
-        await sendTelegram(token, String(chatId), "Bonjour ! Pour recevoir les SOS, ouvrez JASAM-ROUTE → Profil → « Relier Telegram ».");
-      } else {
-        const found = await db.collection("lawyers").where("telegramLinkCode", "==", code).limit(1).get();
-        if (found.empty) {
-          await sendTelegram(token, String(chatId), "Ce lien n'est plus valide. Recommencez depuis votre profil JASAM-ROUTE.");
-        } else {
-          const doc = found.docs[0];
-          await doc.ref.update({
-            telegramChatId: String(chatId),
-            telegramLinkedAt: FieldValue.serverTimestamp(),
-            telegramLinkCode: FieldValue.delete(),
-          });
-          // Message en Markdown : pas de caractère de mise en forme ou de lien venu du profil.
-          const nom = String(doc.get("nom") ?? "").replace(/[_*`[\]]/g, "");
-          const city = knownCity(doc.get("ville"));
-          const scope = city ? `les SOS de ${city} et les alertes nationales` : "les alertes nationales";
-          await sendTelegram(
-            token,
-            String(chatId),
-            `✅ Compte relié, Maître ${nom}.\nVous recevrez ici ${scope} quand vous êtes « disponible » dans l'app.`,
-          );
-        }
-      }
-    }
+    await answerTelegram(db, parseUpdate(req.body), (chatId, message) => sendTelegram(TELEGRAM_BOT_TOKEN.value(), chatId, message));
   } catch (e) {
-    logger.error("Webhook error", e);
+    logger.error("Webhook error", { code: errorCode(e) });
   }
   res.status(200).send("ok"); // Telegram réessaie indéfiniment si on ne répond pas 200
+});
+
+/** Nouveau code de liaison (« Relier Telegram » ou « Changer de Telegram »). */
+export const createTelegramLink = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Connexion requise.");
+  const uid = req.auth.uid;
+  return guard("createTelegramLink", () => createLinkCode(db, uid));
+});
+
+export const unlinkTelegram = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Connexion requise.");
+  const uid = req.auth.uid;
+  return guard("unlinkTelegram", async () => {
+    await unlink(db, uid);
+    return { ok: true as const };
+  });
+});
+
+/** Date les codes que les anciens clients écrivent sur leur fiche. */
+export const telegramCodeRegistry = onDocumentWritten({ document: "lawyers/{uid}", retry: true }, async (event) => {
+  try {
+    await registerClientCode(
+      db,
+      event.params.uid,
+      event.data?.before.get("telegramLinkCode"),
+      event.data?.after.get("telegramLinkCode"),
+      Date.parse(event.time),
+    );
+  } catch (e) {
+    throw new Error(`Telegram code registration failed (${errorCode(e)})`); // livré à nouveau
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -161,30 +237,31 @@ export const publishInfractions = onCall(async (req) => {
 // Admin : validation / retrait d'un avocat
 // ---------------------------------------------------------------------------
 
-export const verifyLawyer = onCall<{ uid?: string; approve?: boolean }>(async (req) => {
+export const verifyLawyer = onCall<{ uid?: unknown; approve?: unknown }>(async (req) => {
   const adminUid = requireAdmin(req);
-  const uid = req.data?.uid;
-  const approve = req.data?.approve === true;
-  if (typeof uid !== "string" || !uid) throw new HttpsError("invalid-argument", "Identifiant manquant.");
+  const uid = requireDocId(req.data?.uid);
+  const approve = req.data?.approve;
+  if (typeof approve !== "boolean") throw new HttpsError("invalid-argument", "Décision manquante.");
 
-  const ref = db.doc(`lawyers/${uid}`);
-  const snap = await ref.get();
-  if (!snap.exists) throw new HttpsError("not-found", "Demande introuvable.");
+  return guard("verifyLawyer", async () => {
+    await (approve ? approveLawyer : rejectLawyer)(db, getAuth(), uid);
+    logger.info("Lawyer verification", { uid, approve, by: adminUid });
+    return { ok: true as const };
+  });
+});
 
-  const target = await getAuth().getUser(uid);
-  const isAdmin = target.customClaims?.role === "admin";
-
-  if (approve) {
-    await ref.update({ verifie: true, verifiedAt: FieldValue.serverTimestamp() });
-    if (!isAdmin) await setRole(uid, "lawyer");
-  } else if (snap.get("verifie")) {
-    await ref.update({ verifie: false, disponible: false });
-    if (!isAdmin) await setRole(uid, "driver");
-  } else {
-    await ref.delete(); // demande refusée
+/**
+ * D1 : déclenchée par la fiche, donc aussi après un retrait fait hors de `verifyLawyer`, et relivrée
+ * après une interruption. La remise au tableau relance l'alerte (`sosRealert`).
+ */
+export const lawyerRetired = onDocumentWritten({ document: "lawyers/{uid}", retry: true, timeoutSeconds: 300 }, async (event) => {
+  if (!lostApproval(event.data?.before.data(), event.data?.after.data())) return;
+  try {
+    const released = await releaseDossiers(db, event.params.uid, "retirement");
+    logger.info("Retired lawyer cases released", { released });
+  } catch (e) {
+    throw new Error(`Case release failed (${errorCode(e)})`); // livré à nouveau
   }
-  logger.info("Lawyer verification", { uid, approve, by: adminUid });
-  return { ok: true as const };
 });
 
 // ---------------------------------------------------------------------------
@@ -210,21 +287,22 @@ export const claimAdmin = onCall(async (req) => {
 // Droit à l'effacement (loi n° 2024/017)
 // ---------------------------------------------------------------------------
 
-export const deleteMyAccount = onCall(async (req) => {
+export const deleteMyAccount = onCall({ secrets: [TELEGRAM_BOT_TOKEN], timeoutSeconds: 300 }, async (req) => {
   if (!req.auth) throw new HttpsError("unauthenticated", "Connexion requise.");
   const uid = req.auth.uid;
-
-  // Les SOS sont conservés comme preuve, mais détachés de l'identité du conducteur.
-  const mySos = await db.collection("sos_alerts").where("driverId", "==", uid).get();
-  for (let i = 0; i < mySos.docs.length; i += 400) {
-    const batch = db.batch();
-    mySos.docs.slice(i, i + 400).forEach((d) => batch.update(d.ref, { driverNom: "", driverTelephone: "", plaque: "" }));
-    await batch.commit();
-  }
-
-  await db.doc(`users/${uid}`).delete();
-  await db.doc(`lawyers/${uid}`).delete();
-  await getAuth().deleteUser(uid);
-  logger.info("Account deleted", { uid, anonymizedSos: mySos.size });
-  return { ok: true as const };
+  return guard("deleteMyAccount", async () => {
+    const counts = await deleteAccount(db, getAuth(), uid, {
+      notifyLawyer: async (lawyerId, sosId) => {
+        const chatId = (await db.doc(`lawyers/${lawyerId}`).get()).get("telegramChatId");
+        if (typeof chatId !== "string" || !chatId) return;
+        await sendTelegram(TELEGRAM_BOT_TOKEN.value(), chatId, "Le conducteur d'un de vos dossiers a supprimé son compte.", {
+          text: "Ouvrir le dossier",
+          url: dossierUrl(sosId),
+        });
+      },
+      logError: (message, detail) => logger.warn(message, { code: errorCode(detail) }),
+    });
+    logger.info("Account deleted", counts); // compteurs seulement, sans identifiant
+    return { ok: true as const };
+  });
 });

@@ -28,7 +28,7 @@ export interface AlertResult {
  */
 export const SEND_DEADLINE_MS = 12_000;
 
-function withDeadline(work: Promise<void>): Promise<void> {
+export function withDeadline(work: Promise<void>): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error("Telegram deadline exceeded")), SEND_DEADLINE_MS);

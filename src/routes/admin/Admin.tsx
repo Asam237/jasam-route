@@ -100,7 +100,8 @@ function InfractionsTab() {
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder="Filtrer…"
-            className="h-11 w-full rounded-xl border border-ink-200 bg-white pl-10 pr-3 focus:border-brand-500 focus:outline-none focus:ring-4 focus:ring-brand-500/15"
+            aria-label="Filtrer les infractions"
+            className="h-11 w-full rounded-xl border border-ink-400 bg-white pl-10 pr-3 focus:border-brand-500 focus:outline-none focus:ring-4 focus:ring-brand-500/15"
           />
         </div>
         <Button icon={<FilePlus2 className="h-4 w-4" />} onClick={() => setEditing({ inf: { ...EMPTY_INFRACTION }, isNew: true })}>
@@ -148,10 +149,10 @@ function InfractionsTab() {
                   </p>
                 </div>
                 {i.valide ? <Badge tone="success">Validée</Badge> : <Badge tone="warning">À valider</Badge>}
-                <button onClick={() => setEditing({ inf: i, isNew: false })} className="rounded-lg p-2 text-ink-500 hover:bg-ink-100 hover:text-ink-900" aria-label="Modifier">
+                <button onClick={() => setEditing({ inf: i, isNew: false })} className="grid h-11 w-11 shrink-0 place-items-center rounded-lg text-ink-500 hover:bg-ink-100 hover:text-ink-900" aria-label={`Modifier : ${i.libelle}`}>
                   <Pencil className="h-4 w-4" />
                 </button>
-                <button onClick={() => setToDelete(i)} className="rounded-lg p-2 text-ink-400 hover:bg-sos-50 hover:text-sos-600" aria-label="Supprimer">
+                <button onClick={() => setToDelete(i)} className="grid h-11 w-11 shrink-0 place-items-center rounded-lg text-ink-500 hover:bg-sos-50 hover:text-sos-700" aria-label={`Supprimer : ${i.libelle}`}>
                   <Trash2 className="h-4 w-4" />
                 </button>
               </li>
@@ -327,7 +328,7 @@ export default function Admin() {
             aria-selected={tab === t.id}
             onClick={() => setTab(t.id)}
             className={cx(
-              "flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition-all duration-200",
+              "flex min-h-11 items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition-all duration-200",
               tab === t.id ? "bg-white text-ink-900 shadow-sm" : "text-ink-500 hover:text-ink-800",
             )}
           >

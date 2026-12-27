@@ -1,16 +1,17 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
-import { BadgeCheck, Clock, LogOut, Mail, Mic, Scale, Send, Smartphone, Trash2, UserRound, ServerOff, ShieldCheck } from "lucide-react";
-import { resolveDriverInfo, saveDriverInfo, useDriverInfo, villeAConfirmer } from "@/lib/driverInfo";
+import { Link, useLocation } from "react-router-dom";
+import { BadgeCheck, Clock, Mail, Mic, Scale, Smartphone, UserRound, ServerOff, ShieldCheck } from "lucide-react";
+import { resolveDriverInfo, saveDriverInfo, useDriverInfo, villeAConfirmer, type ResolvedDriver } from "@/lib/driverInfo";
 import { PHONE_ERROR, VILLE_A_CONFIRMER, VilleSelect } from "@/components/PrepCard";
 import { useAuth } from "@/lib/auth";
 import { Alert, Badge, Button, Card, Input, Modal, PageHeader, Select, Skeleton } from "@/components/ui";
 import { MicTest } from "@/components/MicTest";
+import { DeleteAccount, LogoutButton } from "@/components/AccountActions";
+import { TelegramAlerts } from "@/components/TelegramAlerts";
 import { useToast } from "@/components/toast";
 import { humanError, reportError } from "@/lib/errors";
 import { CITIES, type LawyerProfile } from "@/lib/types";
 import { isValidPhone } from "@/lib/phone";
-import { randomId } from "@/lib/history";
 import { useInstall } from "@/lib/hooks";
 
 type Db = typeof import("@/lib/db");
@@ -47,6 +48,12 @@ export function settleWithin(promise: Promise<unknown>, ms: number): Promise<"do
   });
 }
 
+/** `undefined` : aucun choix à enregistrer (« Douala » non confirmée, ou rien de connu ni de touché). */
+export function villeToSave(draft: string | undefined, driver: ResolvedDriver): string | undefined {
+  if (draft !== undefined) return draft === VILLE_A_CONFIRMER ? undefined : draft;
+  return villeAConfirmer(driver) || !driver.ville ? undefined : driver.ville;
+}
+
 type SaveStatus = { tone: "success" | "info" | "warning"; text: string };
 
 interface ProfileDraft {
@@ -65,7 +72,7 @@ function ProfileForm() {
   const [consent, setConsent] = useState(false);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<SaveStatus | null>(null);
-  const [errors, setErrors] = useState<{ telephone?: string; ville?: string }>({});
+  const [errors, setErrors] = useState<{ telephone?: string }>({});
   const needsConsent = configured && !profile?.consentAt;
   const form = {
     nom: draft.nom ?? profile?.nom ?? "",
@@ -77,17 +84,12 @@ function ProfileForm() {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setStatus(null);
-    const found = {
-      telephone: isValidPhone(form.telephone) ? undefined : PHONE_ERROR,
-      // Enregistrer le profil ne doit jamais confirmer « Douala » à la place du conducteur.
-      ville:
-        form.ville === VILLE_A_CONFIRMER
-          ? "Confirmez « Douala » ou choisissez une autre option avant d'enregistrer."
-          : undefined,
-    };
+    const found = { telephone: isValidPhone(form.telephone) ? undefined : PHONE_ERROR };
     setErrors(found);
-    if (found.telephone || found.ville) return;
-    const local = { telephone: form.telephone, ville: form.ville };
+    if (found.telephone) return;
+    // Enregistrer le profil ne doit jamais confirmer « Douala » à la place du conducteur.
+    const ville = villeToSave(draft.ville, driver);
+    const local = { telephone: form.telephone, ville };
 
     if (!configured) {
       const kept = saveDriverInfo(local, user?.uid);
@@ -107,7 +109,7 @@ function ProfileForm() {
     };
     setSaving(true);
     try {
-      const saved = loadDb().then((db) => db.saveProfile(form, needsConsent));
+      const saved = loadDb().then((db) => db.saveProfile({ ...form, ville }, needsConsent));
       if ((await settleWithin(saved, navigator.onLine ? 8000 : 1500)) === "done") return setStatus(done);
       setStatus({
         tone: "info",
@@ -156,7 +158,7 @@ function ProfileForm() {
             className="uppercase"
           />
         )}
-        <VilleSelect label="Ville (facultatif)" value={form.ville} onChange={set("ville")} error={errors.ville} />
+        <VilleSelect label="Ville (facultatif)" value={form.ville} onChange={set("ville")} />
       </div>
       {needsConsent && (
         <label className="flex cursor-pointer items-start gap-3 rounded-2xl bg-ink-50 p-4 text-sm text-ink-700">
@@ -231,20 +233,6 @@ function LawyerSection() {
     }
   };
 
-  const linkTelegram = async () => {
-    if (!user || !TELEGRAM_BOT) return;
-    try {
-      const code = lawyer?.telegramLinkCode ?? randomId(24);
-      if (!lawyer?.telegramLinkCode) {
-        const db = await loadDb();
-        await db.updateLawyer(user.uid, { telegramLinkCode: code });
-      }
-      window.open(`https://t.me/${TELEGRAM_BOT}?start=${code}`, "_blank", "noopener");
-    } catch (err) {
-      toast.error(humanError(err));
-    }
-  };
-
   if (!lawyer) {
     return (
       <>
@@ -302,24 +290,8 @@ function LawyerSection() {
         )}
         {lawyer.verifie && (
           <>
-            <div className="rounded-2xl bg-ink-50 p-4">
-              <p className="flex items-center gap-2 font-semibold text-ink-900">
-                <Send className="h-4 w-4 text-sky-600" /> Alertes Telegram
-              </p>
-              {lawyer.telegramChatId ? (
-                <p className="mt-1 text-sm text-brand-700">Telegram est relié : vous recevez les SOS de {lawyer.ville}.</p>
-              ) : TELEGRAM_BOT ? (
-                <>
-                  <p className="mt-1 text-sm text-ink-600">Reliez Telegram pour recevoir les SOS instantanément, même app fermée.</p>
-                  <Button size="sm" className="mt-3" variant="outline" onClick={linkTelegram}>
-                    Relier Telegram
-                  </Button>
-                </>
-              ) : (
-                <p className="mt-1 text-sm text-ink-500">Bot Telegram non configuré.</p>
-              )}
-            </div>
-            <Link to="/avocat">
+            <TelegramAlerts lawyer={lawyer} bot={TELEGRAM_BOT} />
+            <Link to="/avocat" className="inline-block">
               <Button icon={<Scale className="h-4 w-4" />}>Ouvrir l'espace avocat</Button>
             </Link>
           </>
@@ -357,39 +329,9 @@ function AdminClaim() {
 }
 
 export default function Profile() {
-  const { configured, ready, user, hasAccount, role, session } = useAuth();
-  const toast = useToast();
-  const navigate = useNavigate();
+  const { configured, ready, user, hasAccount, role } = useAuth();
   const { hash } = useLocation();
   const install = useInstall();
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-
-  const logout = async () => {
-    try {
-      await (await session()).signOut();
-      toast.info("Vous êtes déconnecté.");
-      navigate("/");
-    } catch (err) {
-      toast.error(humanError(err));
-    }
-  };
-
-  const deleteAccount = async () => {
-    setDeleting(true);
-    try {
-      const db = await loadDb();
-      await db.deleteMyAccount();
-      await (await session()).signOut().catch(() => undefined);
-      toast.success("Votre compte et vos données personnelles ont été supprimés.");
-      navigate("/");
-    } catch (err) {
-      toast.error(humanError(err));
-    } finally {
-      setDeleting(false);
-      setConfirmDelete(false);
-    }
-  };
 
   return (
     <div className="mx-auto max-w-2xl space-y-4">
@@ -439,9 +381,7 @@ export default function Profile() {
                   {role === "admin" ? "Administrateur" : role === "lawyer" ? "Avocat partenaire" : "Conducteur"}
                 </p>
               </div>
-              <Button variant="outline" size="sm" icon={<LogOut className="h-4 w-4" />} onClick={logout}>
-                Déconnexion
-              </Button>
+              <LogoutButton />
             </div>
           ) : (
             <div className="space-y-3">
@@ -462,32 +402,9 @@ export default function Profile() {
 
       {configured && user && (
         <div className="pt-4">
-          <Button variant="ghost" className="text-sos-700 hover:bg-sos-50" icon={<Trash2 className="h-4 w-4" />} onClick={() => setConfirmDelete(true)}>
-            Supprimer mon compte et mes données
-          </Button>
+          <DeleteAccount />
         </div>
       )}
-
-      <Modal
-        open={confirmDelete}
-        onClose={() => setConfirmDelete(false)}
-        title="Supprimer votre compte ?"
-        footer={
-          <>
-            <Button variant="outline" block onClick={() => setConfirmDelete(false)}>
-              Annuler
-            </Button>
-            <Button variant="danger" block loading={deleting} onClick={deleteAccount}>
-              Supprimer
-            </Button>
-          </>
-        }
-      >
-        <p className="text-ink-600">
-          Votre profil, votre nom et votre téléphone seront effacés. Les enregistrements des SOS déjà envoyés sont conservés comme preuve, mais
-          détachés de votre identité. Cette action est définitive.
-        </p>
-      </Modal>
     </div>
   );
 }

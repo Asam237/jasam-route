@@ -6,6 +6,19 @@
 /** Délai sans réponse de l'alerte avant d'afficher « Alerte non confirmée ». */
 export const ALERT_CONFIRM_MS = 60_000;
 
+/** D3 : même délai que `functions/src/limits.ts`. Ne sert qu'à griser le bouton, le serveur décide. */
+export const DRIVER_RELEASE_COOLDOWN_MS = 10 * 60 * 1000;
+
+/**
+ * Heure (téléphone) à partir de laquelle « Demander un autre avocat » est de nouveau possible ; `null` : maintenant.
+ * Un délai plus long que la règle ne peut venir que d'une horloge déréglée : on ne grise pas.
+ */
+export function releaseRetryAt(lastReleaseAt: number | undefined, serverRetryAt: number | undefined, now: number): number | null {
+  const times = [lastReleaseAt === undefined ? 0 : lastReleaseAt + DRIVER_RELEASE_COOLDOWN_MS, serverRetryAt ?? 0];
+  const valid = times.filter((t) => t > now && t - now <= DRIVER_RELEASE_COOLDOWN_MS + 60_000);
+  return valid.length ? Math.max(...valid) : null;
+}
+
 interface Stamp {
   toMillis(): number;
 }
@@ -43,6 +56,9 @@ export interface SosRemote {
   lawyerNom?: string;
   driverTelephone?: string;
   position?: unknown;
+  /** Non vide : le dossier a été remis à disposition au moins une fois. */
+  excludedLawyerIds?: string[];
+  lastDriverReleaseAt?: Stamp | null;
 }
 
 export interface SosInput {
@@ -50,6 +66,8 @@ export interface SosInput {
   remote?: SosRemote | null;
   online: boolean;
   now: number;
+  /** Horloge du téléphone : moment où la remise à disposition a été vue. */
+  releasedAt?: number;
 }
 
 export type SosStateName =
@@ -112,7 +130,7 @@ function positionLabel(local: SosLocal | null, remote: SosRemote | null): string
 }
 
 /** `null` : ni le téléphone ni le serveur ne connaissent ce SOS. */
-export function deriveSosState({ local: rawLocal, remote: rawRemote, online, now }: SosInput): SosView | null {
+export function deriveSosState({ local: rawLocal, remote: rawRemote, online, now, releasedAt }: SosInput): SosView | null {
   const local = rawLocal && rawLocal.known !== false ? rawLocal : null;
   const remote = rawRemote ?? null;
   if (!local && !remote) return null;
@@ -172,7 +190,11 @@ export function deriveSosState({ local: rawLocal, remote: rawRemote, online, now
 
   const confirmed = !!local?.synced || (!!remote?.createdAt && !remote.hasPendingWrites);
   if (confirmed) {
-    const since = local?.confirmedAt ?? remote?.createdAt?.toMillis();
+    // Dossier remis à disposition : l'attente de l'alerte repart de la remise, jamais de la création.
+    const released = !!remote?.excludedLawyerIds?.length;
+    const since = released
+      ? (releasedAt ?? remote?.lastDriverReleaseAt?.toMillis())
+      : (local?.confirmedAt ?? remote?.createdAt?.toMillis());
     if (since !== undefined && now - since > ALERT_CONFIRM_MS) {
       return view(
         "unconfirmed-alert",
@@ -181,7 +203,8 @@ export function deriveSosState({ local: rawLocal, remote: rawRemote, online, now
         "Le SOS est envoyé, mais rien ne confirme qu'un avocat a été prévenu.",
       );
     }
-    const detail = scopeLine ? `${scopeLine}. Recherche d'un avocat…` : "Recherche d'un avocat…";
+    const search = released ? "Dossier de nouveau disponible. Recherche d'un avocat…" : "Recherche d'un avocat…";
+    const detail = scopeLine ? `${scopeLine}. ${search}` : search;
     return view("confirmed", "success", "SOS envoyé", detail, {
       shortTitle: scope ? `SOS envoyé · ${scope.short}` : "SOS envoyé",
       scopeLine: null,

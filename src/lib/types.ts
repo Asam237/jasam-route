@@ -75,6 +75,18 @@ export interface SosAlert {
   closedAt?: Timestamp;
   liveEndedAt?: Timestamp;
   notes?: string;
+  /** Écrits par le serveur à la remise à disposition. */
+  excludedLawyerIds?: string[];
+  lastDriverReleaseAt?: Timestamp;
+}
+
+/** Fiche publique d'un SOS libre (`sos_board`) : aucune donnée personnelle. */
+export interface BoardSos {
+  id: string;
+  ville: string;
+  createdAt?: Timestamp;
+  authority: AuthorityKey | null;
+  alertScope?: "city" | "country";
 }
 
 export interface AudioChunkDoc {
@@ -88,6 +100,8 @@ export interface AudioChunkDoc {
   size: number;
   mimeType: string;
   durationMs: number;
+  interruptedBefore?: "reload";
+  interruptedAfter?: "reload";
 }
 
 export const CITIES = ["Douala", "Yaoundé", "Bafoussam", "Garoua", "Bamenda", "Limbé", "Kribi", "Buea", "Maroua", "Bertoua"] as const;

@@ -8,6 +8,8 @@ import { Badge, Button, Card, EmptyState, Modal, PageHeader, Skeleton } from "@/
 import { formatDateTime, formatDuration } from "@/lib/hooks";
 import { AUTHORITIES } from "@/legal/authorities";
 import { useToast } from "@/components/toast";
+import { isControlRunning } from "@/components/ControlBar";
+import { useVigilance } from "@/sos/vigilance";
 
 interface Row {
   key: string;
@@ -17,6 +19,49 @@ interface Row {
   sosId?: string;
   sosStatus?: SosAlert["status"];
   lawyerNom?: string;
+  /** Contrôle de ce téléphone jamais terminé : à comparer à ce qui enregistre réellement. */
+  unended?: string;
+}
+
+/** Verrous posés par `sos/vigilance.ts` sur le contrôle qui enregistre, dans n'importe quel onglet. */
+const LOCK_PREFIX = "jasam-control:";
+
+export type ControlStatus = "running" | "interrupted";
+
+/**
+ * Un contrôle sans fin n'est « En cours » que s'il enregistre vraiment, ici ou dans un autre onglet.
+ * `held === undefined` : autres onglets pas encore consultés, on n'affirme rien.
+ */
+export function controlStatus(
+  controlId: string,
+  v: { phase: string; controlId: string | null; recovered?: { controlId: string } | null },
+  held: ReadonlySet<string> | undefined,
+): ControlStatus | null {
+  if (v.recovered?.controlId === controlId) return "interrupted";
+  if (v.controlId === controlId && isControlRunning(v.phase)) return "running";
+  if (!held) return null;
+  return held.has(controlId) ? "running" : "interrupted";
+}
+
+function useHeldControls(phase: string): ReadonlySet<string> | undefined {
+  const [held, setHeld] = useState<ReadonlySet<string>>();
+  useEffect(() => {
+    let alive = true;
+    const read = async () => {
+      let names: string[] = [];
+      try {
+        names = ((await navigator.locks?.query())?.held ?? []).map((l) => l.name ?? "");
+      } catch {
+        /* Web Locks indisponible : seul cet onglet est connu */
+      }
+      if (alive) setHeld(new Set(names.filter((n) => n.startsWith(LOCK_PREFIX)).map((n) => n.slice(LOCK_PREFIX.length))));
+    };
+    void read();
+    return () => {
+      alive = false;
+    };
+  }, [phase]);
+  return held;
 }
 
 const statusLabel: Record<SosAlert["status"], { label: string; tone: "danger" | "success" | "neutral" }> = {
@@ -31,6 +76,8 @@ export default function HistoryPage() {
   const [controls, setControls] = useState<ControlEntry[] | null>(null);
   const [remote, setRemote] = useState<SosAlert[]>([]);
   const [confirm, setConfirm] = useState(false);
+  const vigilance = useVigilance();
+  const held = useHeldControls(vigilance.phase);
 
   useEffect(() => {
     listControls().then(setControls, () => setControls([]));
@@ -59,6 +106,7 @@ export default function HistoryPage() {
         sosId: c.sosId,
         sosStatus: s?.status,
         lawyerNom: s?.lawyerNom,
+        ...(c.endedAt ? {} : { unended: c.id }),
       };
     });
     // SOS faits depuis un autre appareil
@@ -124,8 +172,9 @@ export default function HistoryPage() {
       ) : (
         <ul className="space-y-3">
           {rows.map((r) => {
+            const state = r.unended ? controlStatus(r.unended, vigilance, held) : null;
             const details = [
-              r.durationMs !== null ? `Durée ${formatDuration(r.durationMs)}` : r.sosId ? null : "En cours",
+              r.durationMs !== null ? `Durée ${formatDuration(r.durationMs)}` : state === "running" ? "En cours" : null,
               r.authority && r.authority in AUTHORITIES ? AUTHORITIES[r.authority as keyof typeof AUTHORITIES].label : null,
               r.lawyerNom,
             ]
@@ -141,13 +190,15 @@ export default function HistoryPage() {
                     {r.sosId ? "SOS" : "Contrôle"} · {formatDateTime(r.at)}
                   </p>
                   {details && <p className="break-words text-sm text-ink-500">{details}</p>}
-                  {r.sosId && (
-                    <div className="mt-1.5">
-                      {r.sosStatus ? (
-                        <Badge tone={statusLabel[r.sosStatus].tone}>{statusLabel[r.sosStatus].label}</Badge>
-                      ) : (
-                        <Badge tone="warning">Envoi en attente</Badge>
-                      )}
+                  {(r.sosId || state === "interrupted") && (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {state === "interrupted" && <Badge tone="warning">Interrompu (rechargement)</Badge>}
+                      {r.sosId &&
+                        (r.sosStatus ? (
+                          <Badge tone={statusLabel[r.sosStatus].tone}>{statusLabel[r.sosStatus].label}</Badge>
+                        ) : (
+                          <Badge tone="warning">Envoi en attente</Badge>
+                        ))}
                     </div>
                   )}
                 </div>

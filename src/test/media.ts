@@ -70,6 +70,7 @@ export class FakeRecorder {
   ondataavailable: ((e: { data: Blob }) => void) | null = null;
   onstop: (() => void) | null = null;
   onerror: (() => void) | null = null;
+  timeslice: number | undefined;
 
   constructor(
     private readonly media: FakeMedia,
@@ -77,8 +78,18 @@ export class FakeRecorder {
     readonly mimeType: string,
   ) {}
 
-  start() {
+  start(timeslice?: number) {
+    this.timeslice = timeslice;
     this.state = "recording";
+  }
+
+  /** Fragment livré en cours d'enregistrement (intervalle écoulé ou requestData). */
+  emit(text: string) {
+    this.ondataavailable?.({ data: new Blob([text], { type: this.mimeType }) });
+  }
+
+  requestData() {
+    queueMicrotask(() => this.emit("(vidage)"));
   }
 
   stop() {

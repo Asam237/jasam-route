@@ -19,6 +19,7 @@ import {
   type PendingChunk,
   type PendingSos,
 } from "@/audio/queue";
+import { bindPhone, listPhones, readPhone, removePhone, rejectPhone } from "./phoneOutbox";
 
 export { processQueue as flushUploads };
 
@@ -66,6 +67,8 @@ async function syncSosDoc(sos: PendingSos, uid: string) {
   const { db } = fb();
   const sosRef = doc(db, "sos_alerts", sos.sosId);
   let onServer = sos.position;
+  // Jamais attendu : la mémoire du téléphone ne retarde pas le SOS.
+  if (!sos.uid) void patchSos(sos.sosId, { uid }).catch((e) => reportError(e, "upload queue"));
   try {
     await withTimeout(
       setDoc(sosRef, {
@@ -93,7 +96,8 @@ async function syncSosDoc(sos: PendingSos, uid: string) {
     const p = snap.data().position;
     onServer = p ? { lat: p.latitude, lng: p.longitude, accuracy: snap.data().positionAccuracy } : null;
   }
-  await confirmSos(sos.sosId, onServer);
+  await confirmSos(sos.sosId, onServer, uid);
+  void bindPhone(sos.sosId, uid);
 }
 
 const uploadAttempts = new Map<string, number>();
@@ -124,25 +128,31 @@ async function uploadChunk(c: PendingChunk) {
   }
 
   const chunkRef = doc(db, "sos_alerts", c.sosId, "chunks", chunkDocId(c.seq));
+  const data = {
+    seq: c.seq,
+    storagePath: path,
+    sha256: c.sha256,
+    prevSha256: c.prevSha256,
+    recordedAt: Timestamp.fromMillis(c.recordedAt),
+    uploadedAt: serverTimestamp(),
+    size: c.blob.size,
+    mimeType: c.mimeType,
+    durationMs: Math.round(c.durationMs),
+  };
+  const write = (extra: { interruptedAfter?: "reload" }) =>
+    withTimeout(setDoc(chunkRef, { ...data, ...extra }), WRITE_TIMEOUT_MS);
   try {
-    await withTimeout(
-      setDoc(chunkRef, {
-        seq: c.seq,
-        storagePath: path,
-        sha256: c.sha256,
-        prevSha256: c.prevSha256,
-        recordedAt: Timestamp.fromMillis(c.recordedAt),
-        uploadedAt: serverTimestamp(),
-        size: c.blob.size,
-        mimeType: c.mimeType,
-        durationMs: Math.round(c.durationMs),
-      }),
-      WRITE_TIMEOUT_MS,
-    );
+    await write(c.interruptedAfter ? { interruptedAfter: c.interruptedAfter } : {});
   } catch (err) {
     if (!isDenied(err)) throw err;
     const snap = await withTimeout(getDoc(chunkRef), READ_TIMEOUT_MS);
-    if (!snap.exists() || snap.data().sha256 !== c.sha256 || snap.metadata?.hasPendingWrites) throw err;
+    if (snap.exists()) {
+      if (snap.data().sha256 !== c.sha256 || snap.metadata?.hasPendingWrites) throw err;
+    } else {
+      // Règles pas encore à jour : elles refusent la mention. La preuve passe avant elle.
+      if (!c.interruptedAfter) throw err;
+      await write({});
+    }
   }
   await removeChunk(c);
 }
@@ -190,9 +200,10 @@ class Loop {
   }
 }
 
-async function documentsPass(sosId: string): Promise<boolean> {
+/** SOS puis position. */
+async function sendSos(sosId: string) {
   let sos = await getPendingSos(sosId);
-  if (!sos || !navigator.onLine) return true;
+  if (!sos) return;
 
   if (!sos.synced) {
     const user = await currentUser();
@@ -202,7 +213,7 @@ async function documentsPass(sosId: string): Promise<boolean> {
 
   // État à jour : le GPS a pu arriver pendant la création.
   sos = await getPendingSos(sosId);
-  if (!sos) return true;
+  if (!sos) return;
   if (sos.synced && sos.position && !sos.positionSynced) {
     await currentUser();
     const { db } = fb();
@@ -216,6 +227,49 @@ async function documentsPass(sosId: string): Promise<boolean> {
     await confirmPosition(sosId, sos.position);
   }
   await removeSosIfDone(sosId);
+}
+
+/** Numéro ajouté ou corrigé après le SOS. Un refus du serveur le met en échec : pas de nouvel essai. */
+async function sendPhone(sosId: string) {
+  const entry = await readPhone(sosId);
+  if (entry?.state !== "pending") return;
+  const sos = await getPendingSos(sosId);
+  if (sos && !sos.synced) return;
+
+  const user = await currentUser();
+  // Autre compte connecté : le numéro attend le retour du compte du SOS.
+  const owner = sos?.uid ?? entry.uid;
+  if (owner && owner !== user.uid) return;
+
+  const sosRef = doc(fb().db, "sos_alerts", sosId);
+  try {
+    await withTimeout(updateDoc(sosRef, { driverTelephone: entry.telephone }), WRITE_TIMEOUT_MS);
+  } catch (err) {
+    if (!isDenied(err) && (err as { code?: string })?.code !== "not-found") throw err;
+    reportError(err, "upload queue");
+    let data: { status?: unknown } | undefined;
+    try {
+      data = (await withTimeout(getDoc(sosRef), READ_TIMEOUT_MS)).data();
+    } catch (e) {
+      if (!isDenied(e)) throw e;
+    }
+    await rejectPhone(entry, data?.status === "closed" ? "closed" : "refused");
+    return;
+  }
+  await removePhone(entry);
+}
+
+/** Position et numéro sont indépendants : l'échec de l'un n'empêche pas l'autre. */
+async function documentsPass(sosId: string): Promise<boolean> {
+  if (!navigator.onLine) return true;
+  let failure: { error: unknown } | undefined;
+  try {
+    await sendSos(sosId);
+  } catch (error) {
+    failure = { error };
+  }
+  await sendPhone(sosId);
+  if (failure) throw failure.error;
   return true;
 }
 
@@ -270,10 +324,15 @@ function documentsFor(sosId: string): Loop {
 async function dispatch() {
   if (!navigator.onLine) return;
   const pending = await listPendingSos();
-  if (pending.length === 0) return;
   const runs = newestFirst(pending).map((s) => documentsFor(s.sosId).request());
-  await Promise.all([...runs, audioLoop.request()]);
-  await audioLoop.current; // relancé par un SOS tout juste créé
+  if (pending.length > 0) runs.push(audioLoop.request());
+  // Lus après le départ des SOS, qui ne les attendent pas.
+  const known = new Set(pending.map((s) => s.sosId));
+  for (const p of await listPhones()) {
+    if (p.state === "pending" && !known.has(p.sosId)) runs.push(documentsFor(p.sosId).request());
+  }
+  await Promise.all(runs);
+  if (pending.length > 0) await audioLoop.current; // relancé par un SOS tout juste créé
 }
 
 /** Envoie tout ce qui attend. Sans danger à appeler souvent. */

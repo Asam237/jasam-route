@@ -251,11 +251,33 @@ describe("saveProfile", () => {
   const form = { nom: " A ", telephone: "6 99 00 00 00", plaque: "lt 1", ville: "" };
 
   it("n'attribue pas Douala et n'envoie pas villeConfirmee avec le reste", async () => {
-    await db.saveProfile({ ...form, ville: undefined }, true);
+    await db.saveProfile(form, true);
     const sent = fs.setDoc.mock.calls[0]?.[1];
     expect(sent).toMatchObject({ nom: "A", telephone: "699000000", plaque: "LT 1", ville: "", consentAt: "ts" });
     expect(sent).not.toHaveProperty("villeConfirmee");
     expect(info.readDriverInfo()?.pending).toBe(false);
+  });
+
+  it("ville absente : ni écrite au serveur ni confirmée", async () => {
+    info.cacheProfile("u1", { telephone: "611111111", ville: "Douala" });
+    await db.saveProfile({ ...form, ville: undefined }, true);
+    expect(fs.setDoc.mock.calls[0]?.[1]).not.toHaveProperty("ville");
+    expect(fs.updateDoc).not.toHaveBeenCalled();
+    expect(info.readDriverInfo()).toMatchObject({ telephone: "699000000", ville: "Douala", villeConfirmee: "", pending: false });
+    expect(sosVille({ ville: "Douala" })).toBe("");
+  });
+
+  it("ville absente : une confirmation existante est gardée", async () => {
+    info.saveDriverInfo({ ville: "Douala" }, "u1");
+    info.markDriverInfoSynced(info.readDriverInfo()!.updatedAt);
+    await db.saveProfile({ ...form, ville: undefined }, false);
+    expect(info.readDriverInfo()).toMatchObject({ ville: "Douala", villeConfirmee: "Douala" });
+  });
+
+  it("ville absente : une ville choisie mais jamais envoyée reste à synchroniser", async () => {
+    info.saveDriverInfo({ ville: "" }, "u1");
+    await db.saveProfile({ ...form, ville: undefined }, false);
+    expect(info.readDriverInfo()).toMatchObject({ ville: "", pending: true });
   });
 
   it("réussit malgré le refus de villeConfirmee", async () => {

@@ -40,6 +40,8 @@ export interface RecoverableControl {
   durationMs: number;
   /** Fin du dernier son conservé, heure du téléphone. */
   lastSoundAt: number;
+  /** Dernière écriture : sert à repérer un contrôle actif ailleurs quand Web Locks manque. */
+  lastWriteAt: number;
 }
 
 export interface ExpiryOptions {
@@ -181,6 +183,7 @@ function toRecoverable(controlId: string, entry: Entry, keep: Set<string>): Reco
     segments,
     durationMs: segments.reduce((sum, s) => sum + s.durationMs, 0),
     lastSoundAt: Math.max(...segments.map((s) => s.startedAt + s.durationMs)),
+    lastWriteAt: session.lastWriteAt,
   };
 }
 
@@ -244,9 +247,17 @@ export async function writeSegment(controlId: string, segment: BufferedSegment):
     os.put({ ...session, lastWriteAt: now, lastAgedFrom: session.seenAt }, sessionKey(controlId));
     return true;
   });
-  // Une écriture ignorée (contrôle terminé) n'est pas une panne du stockage.
-  if (!ended.has(controlId)) setProtection(res.ok ? "on" : "off");
+  // Une écriture ignorée (contrôle terminé ou jamais déclaré) ne dit rien de l'état du stockage.
+  if (!ended.has(controlId) && (!res.ok || res.value)) setProtection(res.ok ? "on" : "off");
   return res.ok && res.value;
+}
+
+/** L'agent peut être précisé après le début du contrôle. */
+export async function setControlAuthority(controlId: string, authority: AuthorityKey | null): Promise<void> {
+  await transact("readwrite", (all, os) => {
+    const session = all.get(controlId)?.session;
+    if (session?.status === "active" && !ended.has(controlId)) os.put({ ...session, authority }, sessionKey(controlId));
+  });
 }
 
 /** À appeler au déclenchement du SOS : les segments de ce contrôle n'expirent plus. */
@@ -290,6 +301,16 @@ export async function clearControl(controlId: string): Promise<boolean> {
   const res = await transact("readwrite", (all, os) => {
     const entry = all.get(controlId);
     if (entry) deleteControl(os, controlId, entry);
+  });
+  return res.ok;
+}
+
+/** Efface tous les contrôles, avec ou sans SOS (suppression du compte). */
+export async function clearAllControls(): Promise<boolean> {
+  if (!hasIdb()) return true;
+  const res = await transact("readwrite", (all, os) => {
+    all.forEach((_entry, controlId) => ended.add(controlId));
+    os.clear();
   });
   return res.ok;
 }

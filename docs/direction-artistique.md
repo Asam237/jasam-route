@@ -476,7 +476,7 @@ Objectif : comprendre qu'il y a eu une coupure et ne rien perdre. Affiché sur `
 | (!) INTERROMPU              Terminer |
 +--------------------------------------+
 | Enregistrement interrompu            |
-| La page a été rechargée.             |
+| L'app a été fermée ou rechargée.     |
 | Audio récupéré : 03:12, jusqu'à 14:07|
 | Rien n'est capté depuis.             |
 |                                      |

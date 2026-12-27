@@ -3,7 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { AlertTriangle } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { Button, Card, EmptyState, Input, Spinner } from "@/components/ui";
-import { humanError } from "@/lib/errors";
+import { humanError, reportError } from "@/lib/errors";
 import { useToast } from "@/components/toast";
 
 export default function FinishLogin() {
@@ -15,12 +15,19 @@ export default function FinishLogin() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const ran = useRef(false);
+  /** Adresse en attente de confirmation : des envois pourraient être abandonnés. */
+  const [confirmFor, setConfirmFor] = useState<string | null>(null);
 
-  const finish = async (address: string) => {
+  const finish = async (address: string, confirmed = false) => {
     setBusy(true);
     setError(null);
     try {
       const s = await session();
+      if (!confirmed) {
+        const unsent = await s.unsentData().catch((e) => (reportError(e, "unsent data"), null));
+        if (unsent && unsent.segments + unsent.phones > 0) return setConfirmFor(address);
+      }
+      setConfirmFor(null);
       await s.completeLogin(window.location.href, address);
       let next = "/profil";
       try {
@@ -53,6 +60,26 @@ export default function FinishLogin() {
     })().catch((e) => setError(humanError(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [configured]);
+
+  if (confirmFor && !error) {
+    return (
+      <Card className="mx-auto mt-6 max-w-md animate-fade-up p-6 sm:p-8">
+        <h1 className="text-xl font-extrabold text-ink-900">Des envois sont en attente</h1>
+        <p className="mt-2 text-ink-600">
+          Si cette adresse a déjà un compte, vous changerez de compte et l'audio ou le numéro encore sur ce téléphone pourraient ne plus
+          partir.
+        </p>
+        <div className="mt-5 space-y-2">
+          <Link to="/historique" className="flex min-h-[52px] items-center justify-center rounded-xl bg-ink-900 px-5 font-semibold text-white">
+            Attendre la fin de l'envoi
+          </Link>
+          <Button variant="outline" block loading={busy} onClick={() => void finish(confirmFor, true)}>
+            Me connecter quand même
+          </Button>
+        </div>
+      </Card>
+    );
+  }
 
   if (error && !needEmail) {
     return (

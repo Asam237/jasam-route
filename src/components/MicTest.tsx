@@ -23,7 +23,9 @@ interface MicTestProps {
 /** « Tester le micro » : on obtient l'autorisation à l'avance, pas devant l'agent. */
 export function MicTest({ onSuccess }: MicTestProps) {
   // Un second accès au micro pourrait couper l'enregistrement du contrôle en cours.
-  const busy = useVigilance().phase !== "idle";
+  // Contrôle interrompu (`recovered`) : rien n'enregistre, le test reste disponible.
+  const { phase: control } = useVigilance();
+  const busy = control !== "idle" && control !== "recovered";
   const [phase, setPhase] = useState<"idle" | "asking" | "recording" | "done" | "error">("idle");
   const [level, setLevel] = useState(0);
   const [url, setUrl] = useState<string | null>(null);

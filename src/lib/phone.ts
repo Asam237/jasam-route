@@ -1,9 +1,17 @@
-/** Normalise un numéro camerounais en format international (+237…). */
+/** Format accepté par firestore.rules pour un numéro ajouté ou corrigé après le SOS : à changer des deux côtés. */
+export const RULE_PHONE = /^\+?[0-9]{8,15}$/;
+
+/** Normalise un numéro camerounais en format international (+237…). Null si la règle le refuserait. */
 export function toIntl(raw: string | undefined | null): string | null {
+  const n = normalize(raw);
+  return n && RULE_PHONE.test(n) ? n : null;
+}
+
+function normalize(raw: string | undefined | null): string | null {
   if (!raw) return null;
   let d = raw.replace(/[^\d+]/g, "");
   if (d.startsWith("00")) d = "+" + d.slice(2);
-  if (d.startsWith("+")) return d.length >= 8 ? d : null;
+  if (d.startsWith("+")) return d;
   if (d.startsWith("237") && d.length === 12) return "+" + d;
   if (d.length === 9) return "+237" + d;
   return d.length >= 8 ? d : null;

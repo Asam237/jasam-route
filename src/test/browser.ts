@@ -3,6 +3,26 @@ import { FakeMedia } from "./media";
 
 export type GeoBehaviour = { lat: number; lng: number; accuracy: number } | "denied" | "pending";
 
+/** Web Locks réduit à ce que l'application utilise (`ifAvailable` et `query`). */
+export function fakeLocks() {
+  const held = new Set<string>();
+  return {
+    held,
+    async request(name: string, _options: unknown, work: (lock: { name: string } | null) => unknown) {
+      if (held.has(name)) return work(null);
+      held.add(name);
+      try {
+        return await work({ name });
+      } finally {
+        held.delete(name);
+      }
+    },
+    async query() {
+      return { held: [...held].map((name) => ({ name })) };
+    },
+  };
+}
+
 /** Installe `window`, `document`, `navigator` et `MediaRecorder` (environnement Node). */
 export function stubBrowser() {
   const media = new FakeMedia();

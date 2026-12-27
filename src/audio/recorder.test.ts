@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stubBrowser } from "@/test/browser";
 import { advance, START, useFakeClock } from "@/test/clock";
-import { extensionFor, isRecordingSupported, LoopRecorder, pickMimeType, type RecorderState } from "./recorder";
+import { extensionFor, isRecordingSupported, LoopRecorder, pickMimeType, type RecordedSegment, type RecorderState } from "./recorder";
 
 let browser: ReturnType<typeof stubBrowser>;
 
@@ -71,6 +71,74 @@ describe("LoopRecorder : boucle de segments", () => {
 
   it("cut() renvoie null quand rien n'enregistre", async () => {
     expect(await new LoopRecorder().cut()).toBeNull();
+  });
+});
+
+describe("LoopRecorder : fragments", () => {
+  const listen = (r: LoopRecorder) => {
+    const seen: RecordedSegment[] = [];
+    r.onProgress((s) => seen.push(s));
+    return seen;
+  };
+
+  it("demande un fragment toutes les 5 s et expose le segment en cours, même idx qu'à la fin", async () => {
+    const recorder = await started();
+    const progress = listen(recorder);
+    const [rec] = browser.media.recorders;
+    expect(rec.timeslice).toBe(5_000);
+    await advance(5_000);
+    rec.emit("a");
+    await advance(5_000);
+    rec.emit("b");
+    expect(progress.map((s) => [s.idx, s.durationMs])).toEqual([[0, 5_000], [0, 10_000]]);
+    expect(await progress[1].blob.text()).toBe("ab");
+    expect(recorder.snapshot()).toHaveLength(0);
+    await advance(20_000);
+    expect(progress).toHaveLength(2); // le fragment final ne passe pas par la progression
+    expect(recorder.snapshot()[0]).toMatchObject({ idx: 0, durationMs: 30_000 });
+    expect(await texts(recorder)).toEqual(["absegment-1"]);
+  });
+
+  it("vide l'enregistreur au passage en arrière-plan", async () => {
+    const recorder = await started();
+    const progress = listen(recorder);
+    await advance(2_000);
+    browser.setVisibility("hidden");
+    await advance(0);
+    expect(progress).toHaveLength(1);
+    expect(progress[0]).toMatchObject({ idx: 0, durationMs: 2_000 });
+  });
+
+  it("ne signale plus rien après stop()", async () => {
+    const recorder = await started();
+    const progress = listen(recorder);
+    recorder.stop();
+    browser.media.recorders[0].emit("tard");
+    expect(progress).toEqual([]);
+  });
+});
+
+describe("LoopRecorder : reprise avec des segments existants", () => {
+  const old = (idx: number): RecordedSegment => ({
+    idx,
+    blob: new Blob([`ancien-${idx}`]),
+    startedAt: START - 60_000 + idx,
+    durationMs: 30_000,
+    mimeType: "audio/webm",
+  });
+
+  it("continue la numérotation et garde les 10 derniers", async () => {
+    const recorder = new LoopRecorder();
+    await recorder.start({ segments: [8, 9, 0, 1, 2, 3, 4, 5, 6, 7].map(old) });
+    await record(2);
+    expect(recorder.snapshot().map((s) => s.idx)).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  });
+
+  it("respecte nextIdx quand les segments récents ne sont plus en mémoire", async () => {
+    const recorder = new LoopRecorder();
+    await recorder.start({ nextIdx: 42 });
+    await record(1);
+    expect(recorder.snapshot().map((s) => s.idx)).toEqual([42]);
   });
 });
 

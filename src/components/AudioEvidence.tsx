@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Download, Pause, Play, ShieldAlert, ShieldCheck, Loader2 } from "lucide-react";
+import { Download, Pause, Play, ShieldAlert, ShieldCheck, Loader2, Scissors } from "lucide-react";
 import type { AudioChunkDoc } from "@/lib/types";
 import { fetchChunkBlob } from "@/lib/db";
-import { sha256Hex, verifyChain } from "@/audio/hash";
+import { findGaps, sha256Hex, verifyChain, type AudioGap } from "@/audio/hash";
 import { formatDuration, formatTime } from "@/lib/hooks";
 import { Alert, Badge, Button, cx } from "./ui";
 import { reportError } from "@/lib/errors";
@@ -10,6 +10,27 @@ import { reportError } from "@/lib/errors";
 interface Loaded {
   url: string;
   hash: string;
+}
+
+const time = (ms: number | null) => formatTime(ms);
+
+function gapText({ fromMs, toMs, cause }: AudioGap): string {
+  const why = cause === "reload" ? " (rechargement)" : "";
+  if (fromMs === null) return `Début manquant : enregistrement interrompu avant ${time(toMs)}${why}`;
+  if (toMs === null) return `Enregistrement interrompu à ${time(fromMs)}, non repris${why}`;
+  return `Interrompu de ${time(fromMs)} à ${time(toMs)}${why}`;
+}
+
+/** Coupures de l'enregistrement. Un segment sans heure ne permet pas de les situer : il est ignoré. */
+function audioGaps(chunks: AudioChunkDoc[]): AudioGap[] {
+  return findGaps(
+    chunks.flatMap((c) => {
+      const recordedAt = c.recordedAt?.toMillis?.();
+      if (typeof recordedAt !== "number") return [];
+      const { seq, interruptedBefore, interruptedAfter } = c;
+      return [{ seq, recordedAt, durationMs: Number(c.durationMs) || 0, interruptedBefore, interruptedAfter }];
+    }),
+  );
 }
 
 export function AudioEvidence({ chunks, sosId }: { chunks: AudioChunkDoc[]; sosId: string }) {
@@ -54,7 +75,8 @@ export function AudioEvidence({ chunks, sosId }: { chunks: AudioChunkDoc[]; sosI
     return { problems, complete };
   }, [chunks, loaded]);
 
-  const totalMs = chunks.reduce((a, c) => a + (c.durationMs || 0), 0);
+  const totalMs = chunks.reduce((a, c) => a + (Number(c.durationMs) || 0), 0);
+  const gaps = audioGaps(chunks);
 
   const play = (seq: number) => {
     const l = loaded.get(seq);
@@ -121,6 +143,19 @@ export function AudioEvidence({ chunks, sosId }: { chunks: AudioChunkDoc[]; sosI
         </Alert>
       )}
 
+      {gaps.length > 0 && (
+        <Alert tone="warning" icon={<Scissors className="h-5 w-5" aria-hidden />} title="Coupures dans l'enregistrement">
+          <ul>
+            {gaps.map((g) => (
+              <li key={`${g.afterSeq}-${g.beforeSeq}`} className="text-sm">
+                {gapText(g)}
+              </li>
+            ))}
+          </ul>
+          <p className="mt-1 text-xs">Heures déclarées par le téléphone du conducteur.</p>
+        </Alert>
+      )}
+
       <audio
         ref={audio}
         onPlay={() => setPlaying(true)}
@@ -141,7 +176,7 @@ export function AudioEvidence({ chunks, sosId }: { chunks: AudioChunkDoc[]; sosI
                 onClick={() => play(c.seq)}
                 disabled={!l}
                 className={cx(
-                  "grid h-9 w-9 shrink-0 place-items-center rounded-full transition",
+                  "grid h-11 w-11 shrink-0 place-items-center rounded-full transition",
                   isCur && playing ? "bg-brand-600 text-white" : "bg-ink-100 text-ink-700 hover:bg-ink-200",
                   "disabled:opacity-40",
                 )}
@@ -157,11 +192,11 @@ export function AudioEvidence({ chunks, sosId }: { chunks: AudioChunkDoc[]; sosI
               </button>
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-semibold text-ink-900">
-                  Segment {c.seq + 1} · {formatTime(c.recordedAt?.toDate())}
+                  Segment {c.seq + 1} · {formatTime(c.recordedAt?.toDate?.())}
                 </p>
-                <p className="truncate font-mono text-[11px] text-ink-400" title={c.sha256}>
-                  {formatDuration(c.durationMs)} · sha256 {c.sha256.slice(0, 16)}…
-                  {c.uploadedAt && ` · reçu ${formatTime(c.uploadedAt.toDate())}`}
+                <p className="truncate font-mono text-[11px] text-ink-500" title={c.sha256}>
+                  {formatDuration(c.durationMs)} · sha256 {String(c.sha256 ?? "").slice(0, 16)}…
+                  {c.uploadedAt && ` · reçu ${formatTime(c.uploadedAt.toDate?.())}`}
                 </p>
               </div>
               {failed.has(c.seq) && <Badge tone="danger">Erreur</Badge>}
@@ -169,9 +204,9 @@ export function AudioEvidence({ chunks, sosId }: { chunks: AudioChunkDoc[]; sosI
               {l && (
                 <a
                   href={l.url}
-                  download={`jasam-${sosId}-${String(c.seq + 1).padStart(3, "0")}.${c.storagePath.split(".").pop()}`}
-                  className="rounded-full p-2 text-ink-400 transition hover:bg-ink-100 hover:text-ink-700"
-                  aria-label="Télécharger"
+                  download={`jasam-${sosId}-${String(c.seq + 1).padStart(3, "0")}.${String(c.storagePath ?? "").split(".").pop()}`}
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-full text-ink-500 transition hover:bg-ink-100 hover:text-ink-700"
+                  aria-label={`Télécharger le segment ${c.seq + 1}`}
                 >
                   <Download className="h-4 w-4" />
                 </a>

@@ -5,6 +5,8 @@ import { useAuth } from "@/lib/auth";
 import { watchChunks, closeSosAsDriver } from "@/lib/db";
 import { Timeline, type Step } from "@/components/Timeline";
 import { SosState } from "@/components/SosState";
+import { SosPhone } from "@/components/SosPhone";
+import { SosRelease } from "@/components/SosRelease";
 import { Alert, Badge, Button, Card, EmptyState, Modal, Skeleton } from "@/components/ui";
 import { useToast } from "@/components/toast";
 import { humanError } from "@/lib/errors";
@@ -16,7 +18,7 @@ import { processQueue } from "@/sos/uploader";
 
 export default function SosStatus() {
   const { id = "" } = useParams();
-  const { configured } = useAuth();
+  const { configured, user } = useAuth();
   const toast = useToast();
   const online = useOnline();
   const v = useVigilance();
@@ -69,6 +71,8 @@ export default function SosStatus() {
   const pendingLocal = local?.pending ?? 0;
   const liveHere = v.sosId === id;
   const closed = view.state === "closed";
+  // Les commandes du conducteur ne sont pas proposées à un admin ou à l'avocat qui ouvre cette page.
+  const isDriver = !sos || sos.driverId === user?.uid;
 
   // « Envoyé » repose sur l'acquittement du serveur, jamais sur la mise en file.
   const acked = sos && !sos.hasPendingWrites ? sos : null;
@@ -165,6 +169,18 @@ export default function SosStatus() {
         </Alert>
       )}
 
+      {isDriver && (
+        <SosPhone
+          key={`phone-${id}`}
+          sosId={id}
+          uid={user?.uid}
+          // SOS arrivé : un numéro pas encore acquitté est dans la boîte d'envoi, qui passe en premier.
+          dossier={sent && sos ? (sos.driverTelephone ?? "") : undefined}
+          closed={closed}
+          online={online}
+        />
+      )}
+
       {sos?.lawyerTelephone && (
         <Card className="animate-fade-up p-5">
           <p className="text-sm font-semibold text-ink-500">Votre avocat</p>
@@ -193,6 +209,16 @@ export default function SosStatus() {
         <Timeline steps={steps} />
       </Card>
 
+      {isDriver && sos?.status === "taken" && !closed && (
+        <SosRelease
+          key={`release-${id}`}
+          sosId={id}
+          lawyerNom={sos.lawyerNom}
+          lastReleaseAt={sos.lastDriverReleaseAt?.toMillis()}
+          online={online}
+        />
+      )}
+
       <Card className="animate-fade-up p-5">
         <div className="flex items-start gap-3">
           <CloudUpload className="mt-0.5 h-5 w-5 shrink-0 text-brand-700" aria-hidden />
@@ -211,7 +237,8 @@ export default function SosStatus() {
 
       <p className="flex items-start gap-2 px-1 text-sm text-ink-500">
         <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-brand-700" aria-hidden />
-        Seuls vous et l'avocat assigné pouvez écouter cet enregistrement.
+        Vous et l'avocat assigné à votre dossier pouvez écouter cet enregistrement. JASAMTECH ne l'écoute pas, sauf si un administrateur prend
+        lui-même votre dossier.
       </p>
 
       {sos && !closed && !liveHere && (

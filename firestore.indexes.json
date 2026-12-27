@@ -32,6 +32,22 @@
         { "fieldPath": "verifie", "order": "ASCENDING" },
         { "fieldPath": "createdAt", "order": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "sos_board",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "ville", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "sos_board",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "alertScope", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []
