@@ -35,26 +35,9 @@ export const publicEntry = ({ id, ville, createdAt, authority, alertScope }: Sos
   alertScope,
 });
 
-export interface Taker {
-  uid: string;
-  nom: string;
-  telephone: string;
-}
-
-/**
- * Identité écrite à la prise : celle de la fiche, à l'identique (les règles la comparent).
- * `null` : la prise n'est pas possible (fiche en cours de chargement, absente ou non validée).
- */
-export function takerIdentity(
-  lawyer: LawyerProfile | null | undefined,
-  role: Role,
-  user: { uid: string; email: string | null } | null,
-): Taker | null {
-  if (!user || lawyer === undefined) return null;
-  if (lawyer && (lawyer.verifie || role === "admin")) return { uid: user.uid, nom: lawyer.nom, telephone: lawyer.telephone };
-  // Un admin sans fiche peut prendre un dossier, sous son adresse.
-  if (!lawyer && role === "admin") return { uid: user.uid, nom: (user.email ?? "Administrateur").slice(0, 80), telephone: "" };
-  return null;
+/** Fiche validée, ou admin. Le serveur vérifie et inscrit lui-même l'identité de la fiche. */
+export function canTake(lawyer: LawyerProfile | null | undefined, role: Role, user: { uid: string } | null): boolean {
+  return !!user && lawyer !== undefined && (role === "admin" || !!lawyer?.verifie);
 }
 
 export interface Seen {

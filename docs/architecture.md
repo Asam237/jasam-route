@@ -1,5 +1,7 @@
 # Architecture : évolution de JASAM-ROUTE
 
+> **Mise à jour du 2026-12-28 : Firebase est remplacé par Cloudflare (ADR-009, §11).** Ce qui décrit Firestore, Storage, les Cloud Functions, les règles et l'ordre de déploiement est conservé pour l'historique. Le fonctionnement sur le téléphone (audio, file d'envoi, SOS) reste valable. État actuel du serveur : `docs/documentation.md` §5 et 6.
+
 Statut : brouillon à valider. Date : 2026-12-25. Sources : `docs/brief.md`, `docs/specs-fonctionnelles.md`, `docs/direction-artistique.md`, `docs/avancement.md`, `apps.md`, lecture du code. Rien n'a été exécuté.
 
 Il s'agit de faire évoluer l'application existante, pas de la réécrire.
@@ -561,7 +563,7 @@ Règles de prudence :
 
 ## 11. Décisions d'architecture (ADR)
 
-### ADR-001 : conserver React + Vite + Firebase + Cloudflare Pages. Statut : **accepté (2026-12-25)**
+### ADR-001 : conserver React + Vite + Firebase + Cloudflare Pages. Statut : **accepté (2026-12-25)** ; partie Firebase **remplacée par ADR-009**
 - **Contexte** : `CLAUDE.md` prévoit Next.js. L'application existe, son cœur est un site statique hors ligne, le budget est de 0 F CFA pour 1 à 2 développeurs. `apps.md` §9 écarte Next.js.
 
 | Option | Conséquence |
@@ -593,6 +595,14 @@ Portée d'une ville non confirmée à valider (§4.6).
 Seule protection forte qui ne modifie pas l'envoi du conducteur (§7).
 
 ---
+
+### ADR-009 : Cloudflare à la place de Firebase. Statut : **accepté (2026-12-28, demandé par l'utilisateur)**
+- **Contexte** : Firebase Storage et Functions exigent une carte bancaire ; aucun projet utilisable n'était disponible. L'utilisateur a demandé une solution gratuite, ni Firebase ni Supabase.
+- **Décision** : un Worker sert le site et `/api/*` à la même adresse ; D1 pour les données ; Durable Object `Hub` pour le suivi en direct ; tâche planifiée chaque minute ; audio dans D1, R2 facultatif.
+- **Comptes** : le conducteur reste anonyme. Le téléphone crée son jeton et l'identifiant s'en déduit par calcul : le SOS part en une requête, sans inscription préalable, et deux onglets ont le même compte (corrige A2/I3). Avocats et administrateurs se connectent par un code du bot Telegram, sans service d'e-mail.
+- **Droits** : vérifiés par le serveur à chaque demande, rôle relu en base. Remplace les règles A et B, `sos_board` et les rôles portés par le jeton ; corrige C8 et D9.
+- **Dépendances ajoutées** : `zod` (validation des entrées, serveur seulement) ; pour le développement, `wrangler` (outil officiel de mise en ligne), `miniflare` et `esbuild` (tests du serveur dans le simulateur officiel), `@cloudflare/workers-types`. Retirées : `firebase`, `firebase-tools`, `@firebase/rules-unit-testing`.
+- **Contreparties** : dépendance à Telegram pour les avocats ; base de 500 Mo dans l'offre gratuite ; 20 avocats contactés au plus par alerte ; pas de reprise des données Firebase (aucune n'existait).
 
 ## 12. Tâches
 

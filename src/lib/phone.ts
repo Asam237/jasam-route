@@ -1,4 +1,4 @@
-/** Format accepté par firestore.rules pour un numéro ajouté ou corrigé après le SOS : à changer des deux côtés. */
+/** Format accepté par le serveur (worker/src/sos.ts) pour un numéro ajouté ou corrigé après le SOS : à changer des deux côtés. */
 export const RULE_PHONE = /^\+?[0-9]{8,15}$/;
 
 /** Normalise un numéro camerounais en format international (+237…). Null si la règle le refuserait. */

@@ -4,12 +4,10 @@ import type { Segment } from "@/audio/recorder";
 import { freshPhone, reloadApp } from "@/test/app";
 import { stubBrowser } from "@/test/browser";
 import { advance, gate, settle, START, until, useFakeClock } from "@/test/clock";
-import { firebaseError, resetBackend, type Backend, type Op } from "@/test/firebase";
+import { apiError, resetBackend, type Backend, type Op } from "@/test/server";
 
-vi.mock("firebase/firestore", async () => (await import("@/test/firebase")).firestoreModule);
-vi.mock("firebase/storage", async () => (await import("@/test/firebase")).storageModule);
-vi.mock("@/lib/firebase", async () => (await import("@/test/firebase")).firebaseLibModule);
-vi.mock("@/lib/session", async () => (await import("@/test/firebase")).sessionModule);
+vi.mock("@/lib/api", async () => (await import("@/test/server")).apiModule);
+vi.mock("@/lib/session", async () => (await import("@/test/server")).sessionModule);
 
 type Queue = typeof import("@/audio/queue");
 type Uploader = typeof import("./uploader");
@@ -55,9 +53,8 @@ async function queueSos(sosId: string, texts: string[] = []) {
 async function expectIntactOnServer(sosId: string, texts: string[]) {
   const chunks = server.chunks(sosId);
   expect(chunks.map((c) => c.seq)).toEqual(texts.map((_, i) => i));
-  const files = chunks.map((c) => server.files.get(c.storagePath)!);
-  expect(await Promise.all(files.map((f) => f.blob.text()))).toEqual(texts);
-  const recomputed = new Map(await Promise.all(files.map(async (f, i) => [i, await sha256Hex(f.blob)] as const)));
+  expect(await Promise.all(chunks.map((c) => c.blob.text()))).toEqual(texts);
+  const recomputed = new Map(await Promise.all(chunks.map(async (c, i) => [i, await sha256Hex(c.blob)] as const)));
   expect(verifyChain(chunks, recomputed)).toEqual([]);
 }
 
@@ -104,7 +101,7 @@ describe("envoi", () => {
   it("reprend seul 5 s après une coupure en cours d'envoi, sans doublon", async () => {
     await queueSos("s1", ["a", "b", "c"]);
     server.before = (op, path) => {
-      if (op === "uploadBytes" && path.endsWith("00001.webm")) throw firebaseError("storage/retry-limit-exceeded");
+      if (op === "chunk" && path === "s1/1") throw apiError("unavailable");
     };
     await uploader.processQueue();
     expect(server.chunks("s1")).toHaveLength(1);
@@ -113,13 +110,12 @@ describe("envoi", () => {
     await advance(5_000);
     await until(() => server.chunks("s1").length === 3, "reprise");
     await expectIntactOnServer("s1", ["a", "b", "c"]);
-    expect(server.count("uploadBytes audio/s1/00000")).toBe(1);
+    expect(server.count("chunk s1/0")).toBe(1);
   });
 
   it.each<[Op, string]>([
-    ["setDoc", "sos_alerts/s1"],
-    ["uploadBytes", "audio/s1/00000.webm"],
-    ["setDoc", "sos_alerts/s1/chunks/00000"],
+    ["create", "s1"],
+    ["chunk", "s1/0"],
   ])("réponse perdue après %s %s : la reprise ne crée pas de doublon", async (lostOp, lostPath) => {
     await queueSos("s1", ["a"]);
     let lost = false;
@@ -127,20 +123,20 @@ describe("envoi", () => {
       if (op === lostOp && path === lostPath) {
         lost = true;
         server.after = () => undefined;
-        throw firebaseError("unavailable");
+        throw apiError("unavailable");
       }
     };
     await uploader.processQueue();
     expect(lost).toBe(true);
     await uploader.processQueue();
     await expectIntactOnServer("s1", ["a"]);
-    expect(server.files.size).toBe(1);
+    expect(server.chunks("s1")).toHaveLength(1);
     expect(await queue.listPendingChunks()).toEqual([]);
   });
 
   it("reprend après un rechargement au milieu d'un envoi", async () => {
     await queueSos("s1", ["a", "b"]);
-    const stuck = block((op, path) => op === "uploadBytes" && path.endsWith("00001.webm"));
+    const stuck = block((op, path) => op === "chunk" && path === "s1/1");
     void uploader.processQueue();
     await stuck.reached();
     server.before = () => undefined;
@@ -148,7 +144,7 @@ describe("envoi", () => {
     await load();
     await uploader.processQueue();
     await expectIntactOnServer("s1", ["a", "b"]);
-    expect(server.count("uploadBytes audio/s1/00000")).toBe(1);
+    expect(server.count("chunk s1/0")).toBe(1);
   });
 
   it("joint la position, signale la fin du direct puis retire le SOS de la file", async () => {
@@ -159,14 +155,14 @@ describe("envoi", () => {
     expect(server.sos("s1")).toMatchObject({
       position: { latitude: 4.05, longitude: 9.7 },
       positionAccuracy: 12,
-      liveEndedAt: "SERVER_TIMESTAMP",
+      liveEndedAt: 1,
     });
     expect(await queue.listPendingSos()).toEqual([]);
   });
 
   it("abandonne la création du SOS après 20 s sans réponse, puis réessaie", async () => {
     await queueSos("s1");
-    const stuck = block((op) => op === "setDoc");
+    const stuck = block((op) => op === "create");
     void uploader.processQueue();
     await stuck.reached();
     await advance(20_000);
@@ -176,10 +172,22 @@ describe("envoi", () => {
   });
 });
 
+it("session fermée ailleurs : le SOS part aussitôt sous un nouveau compte", async () => {
+  await queueSos("s1");
+  await queue.patchSos("s1", { uid: "ferme" });
+  server.before = () => {
+    server.before = () => undefined;
+    throw apiError("unauthenticated");
+  };
+  await uploader.processQueue();
+  expect(server.sos("s1")).toMatchObject({ driverId: "driver-1" });
+  expect(await queue.getPendingSos("s1")).toMatchObject({ synced: true, uid: "driver-1" });
+});
+
 describe("X2 : ce qui est ajouté pendant un envoi doit partir sans autre déclencheur", () => {
   async function addedDuringUpload(add: () => Promise<void>) {
     await queueSos("A", ["a"]);
-    const stuck = block((op, path) => op === "uploadBytes" && path.startsWith("audio/A/00000"));
+    const stuck = block((op, path) => op === "chunk" && path === "A/0");
     const first = uploader.processQueue();
     await stuck.reached();
     await add();
@@ -205,7 +213,7 @@ describe("X3 : un SOS refusé ne doit pas bloquer les autres", () => {
   it("X3 : ancien SOS d'un autre compte, le nouveau part quand même", async () => {
     await queueSos("A-ancien", ["a"]);
     server.before = (op) => {
-      if (op === "uploadBytes") throw firebaseError("unavailable");
+      if (op === "chunk") throw apiError("unavailable");
     };
     await uploader.processQueue();
     server.before = () => undefined;
@@ -214,7 +222,7 @@ describe("X3 : un SOS refusé ne doit pas bloquer les autres", () => {
     await queueSos("B-nouveau");
     await uploader.processQueue();
     // Contrôle du montage : l'ancien segment a bien été retenté et refusé.
-    expect(server.count("getMetadata audio/A-ancien/")).toBeGreaterThanOrEqual(1);
+    expect(server.count("chunk A-ancien/")).toBeGreaterThanOrEqual(2);
     expect(server.sos("B-nouveau")).toBeDefined();
   });
 });
@@ -222,7 +230,7 @@ describe("X3 : un SOS refusé ne doit pas bloquer les autres", () => {
 describe("X4 : la position ne doit pas attendre l'audio", () => {
   it("X4 : position écrite alors que l'envoi d'un segment traîne", async () => {
     await queueSos("s1", ["a"]);
-    const stuck = block((op) => op === "uploadBytes");
+    const stuck = block((op) => op === "chunk");
     const run = uploader.processQueue();
     await stuck.reached();
     await queue.setPendingPosition("s1", { lat: 4.05, lng: 9.7, accuracy: 12 });
@@ -251,8 +259,8 @@ describe("hors liste X : écritures sans limite de durée", () => {
     await queueSos("A");
     await uploader.processQueue();
     await queue.setPendingPosition("A", { lat: 4.05, lng: 9.7, accuracy: 12 }); // GPS arrivé après la création
-    // Firestore ne résout une écriture qu'à l'acquittement du serveur : réseau « connecté » mais muet.
-    const stuck = block((op) => op === "updateDoc");
+    // Réseau « connecté » mais muet.
+    const stuck = block((op) => op === "patch");
     void uploader.processQueue();
     await stuck.reached();
     await queueSos("B");
@@ -265,9 +273,8 @@ describe("hors liste X : écritures sans limite de durée", () => {
 
 describe("écriture abandonnée après délai qui aboutit plus tard", () => {
   it.each<[Op, string, number]>([
-    ["setDoc", "sos_alerts/s1", 20_000],
-    ["uploadBytes", "audio/s1/00000.webm", 60_000],
-    ["setDoc", "sos_alerts/s1/chunks/00000", 20_000],
+    ["create", "s1", 20_000],
+    ["chunk", "s1/0", 60_000],
   ])("%s %s : ni doublon, ni perte", async (op, path, delay) => {
     await queueSos("s1", ["a"]);
     const stuck = block((o, p) => o === op && p === path);
@@ -282,13 +289,13 @@ describe("écriture abandonnée après délai qui aboutit plus tard", () => {
     await advance(5_000);
     await until(async () => (await queue.listPendingChunks("s1")).length === 0, "reprise");
     await expectIntactOnServer("s1", ["a"]);
-    expect(server.files.size).toBe(1);
+    expect(server.chunks("s1")).toHaveLength(1);
     expect(await queue.getPendingSos("s1")).toMatchObject({ synced: true });
   });
 
   it("la position arrivée après la tentative abandonnée n'est pas marquée envoyée à tort", async () => {
     await queueSos("s1");
-    const stuck = block((o) => o === "setDoc");
+    const stuck = block((o) => o === "create");
     void uploader.processQueue();
     await stuck.reached();
     server.before = () => undefined;
@@ -305,7 +312,7 @@ describe("écriture abandonnée après délai qui aboutit plus tard", () => {
     await queueSos("s1");
     await uploader.processQueue();
     await queue.setPendingPosition("s1", { lat: 4.05, lng: 9.7, accuracy: 12 });
-    const stuck = block((o) => o === "updateDoc");
+    const stuck = block((o) => o === "patch");
     void uploader.processQueue();
     await stuck.reached();
     server.before = () => undefined;
@@ -320,7 +327,7 @@ describe("écriture abandonnée après délai qui aboutit plus tard", () => {
 describe("priorité et limites", () => {
   it("un fichier qui n'aboutit jamais ne bloque pas le SOS suivant", async () => {
     await queueSos("A", ["a"]);
-    const stuck = block((o, p) => o === "uploadBytes" && p.startsWith("audio/A/"));
+    const stuck = block((o, p) => o === "chunk" && p.startsWith("A/"));
     void uploader.processQueue();
     await stuck.reached();
     await queueSos("B", ["b"]);
@@ -338,18 +345,18 @@ describe("priorité et limites", () => {
     }
     // Les deux documents sont d'abord confirmés, audio refusé : la priorité porte sur les SOS confirmés.
     server.before = (op) => {
-      if (op === "uploadBytes") throw firebaseError("unavailable");
+      if (op === "chunk") throw apiError("unavailable");
     };
     await uploader.processQueue();
     expect([server.sos("ancien"), server.sos("recent")].every(Boolean)).toBe(true);
     server.before = () => undefined;
     server.log.length = 0;
     await uploader.processQueue();
-    const order = server.log.filter((l) => l.startsWith("uploadBytes"));
-    expect(order).toEqual(["uploadBytes audio/recent/00000.webm", "uploadBytes audio/ancien/00000.webm"]);
+    const order = server.log.filter((l) => l.startsWith("chunk"));
+    expect(order).toEqual(["chunk recent/0", "chunk ancien/0"]);
   });
 
-  it("X10 : coupe les champs aux longueurs des règles", async () => {
+  it("X10 : coupe les champs aux longueurs admises par le serveur", async () => {
     await queue.createPendingSos({
       sosId: "s1",
       createdAtClient: START,

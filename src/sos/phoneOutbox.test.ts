@@ -2,12 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { freshPhone, reloadApp } from "@/test/app";
 import { stubBrowser } from "@/test/browser";
 import { advance, gate, settle, START, until, useFakeClock } from "@/test/clock";
-import { firebaseError, resetBackend, type Backend } from "@/test/firebase";
+import { apiError, resetBackend, type Backend } from "@/test/server";
 
-vi.mock("firebase/firestore", async () => (await import("@/test/firebase")).firestoreModule);
-vi.mock("firebase/storage", async () => (await import("@/test/firebase")).storageModule);
-vi.mock("@/lib/firebase", async () => (await import("@/test/firebase")).firebaseLibModule);
-vi.mock("@/lib/session", async () => (await import("@/test/firebase")).sessionModule);
+vi.mock("@/lib/api", async () => (await import("@/test/server")).apiModule);
+vi.mock("@/lib/session", async () => (await import("@/test/server")).sessionModule);
 
 let browser: ReturnType<typeof stubBrowser>;
 let server: Backend;
@@ -44,10 +42,10 @@ async function sentSos(sosId: string) {
   await queueSos(sosId);
   await queue.markLiveEnded(sosId);
   await uploader.processQueue();
-  server.log.length = 0; // la fin du direct est aussi un updateDoc
+  server.log.length = 0; // la fin du direct est aussi une correction
 }
 const phoneOnServer = (id: string) => server.sos(id)?.driverTelephone;
-const phoneWrites = () => server.count("updateDoc sos_alerts/s1");
+const phoneWrites = () => server.count("patch s1");
 
 describe("numéro ajouté après le SOS", () => {
   it("hors ligne avant l'envoi du SOS : part après le SOS, au retour du réseau", async () => {
@@ -62,7 +60,7 @@ describe("numéro ajouté après le SOS", () => {
     uploader.installQueueTriggers();
     browser.goOnline();
     await until(() => phoneOnServer("s1") === "+237699000000", "numéro envoyé");
-    expect(server.log[0]).toBe("setDoc sos_alerts/s1");
+    expect(server.log[0]).toBe("create s1");
     await until(async () => (await outbox.readPhone("s1")) === null, "entrée retirée");
   });
 
@@ -83,7 +81,7 @@ describe("numéro ajouté après le SOS", () => {
 
   it("dossier clos : échec définitif, aucun nouvel essai ; une nouvelle saisie réessaie", async () => {
     await sentSos("s1");
-    server.docs.set("sos_alerts/s1", { ...server.sos("s1")!, status: "closed" });
+    server.close("s1");
     await outbox.queuePhone("s1", "699000000", "driver-1");
     await until(async () => (await outbox.readPhone("s1"))?.state === "failed", "échec");
     expect((await outbox.readPhone("s1"))?.reason).toBe("closed");
@@ -98,7 +96,7 @@ describe("numéro ajouté après le SOS", () => {
   it("panne réseau : reste en attente et réessaie seul", async () => {
     await sentSos("s1");
     server.before = (op) => {
-      if (op === "updateDoc") throw firebaseError("unavailable");
+      if (op === "patch") throw apiError("unavailable");
     };
     await outbox.queuePhone("s1", "699000000", "driver-1");
     await until(() => phoneWrites() === 1, "premier essai");
@@ -112,7 +110,7 @@ describe("numéro ajouté après le SOS", () => {
   it("une correction faite pendant l'envoi n'est pas perdue", async () => {
     await sentSos("s1");
     const barrier = gate();
-    server.before = (op) => (op === "updateDoc" ? barrier.wait : undefined);
+    server.before = (op) => (op === "patch" ? barrier.wait : undefined);
     await outbox.queuePhone("s1", "699000000", "driver-1");
     await until(() => phoneWrites() === 1, "envoi en cours");
     await outbox.queuePhone("s1", "677000000", "driver-1");
@@ -135,7 +133,7 @@ describe("numéro ajouté après le SOS", () => {
 
   it("un numéro refusé n'empêche ni le SOS suivant ni la position", async () => {
     await sentSos("s1");
-    server.docs.set("sos_alerts/s1", { ...server.sos("s1")!, status: "closed" });
+    server.close("s1");
     await outbox.queuePhone("s1", "699000000", "driver-1");
     await queueSos("s2");
     await queue.setPendingPosition("s2", { lat: 4, lng: 9, accuracy: 10 });
@@ -157,7 +155,7 @@ describe("changement de compte avec un SOS en file (S7)", () => {
     await queueSos("envoye");
     await queue.enqueueSegments("envoye", [segment("a"), segment("b")]);
     server.before = (op) => {
-      if (op === "uploadBytes") throw firebaseError("unavailable");
+      if (op === "chunk") throw apiError("unavailable");
     };
     await uploader.processQueue();
     expect(await queue.getPendingSos("envoye")).toMatchObject({ synced: true, uid: "avocat" });
@@ -184,7 +182,7 @@ describe("changement de compte avec un SOS en file (S7)", () => {
     await queue.enqueueSegments("s1", [segment("a")]);
     server.after = () => {
       server.after = () => undefined;
-      throw firebaseError("unavailable");
+      throw apiError("unavailable");
     };
     await uploader.processQueue();
     server.uid = "anonyme";

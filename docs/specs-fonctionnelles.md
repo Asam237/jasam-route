@@ -1,5 +1,7 @@
 # Spécifications fonctionnelles : amélioration de JASAM-ROUTE
 
+> Depuis le 2026-12-28, Firebase est remplacé par Cloudflare et la connexion par e-mail par un code Telegram (ADR-009 de `docs/architecture.md`). Les user stories restent valables ; les mentions de Firebase sont historiques.
+
 Statut : brouillon à valider. Date : 2026-12-25. Source : `docs/brief.md`, `apps.md`, lecture du code.
 
 ## 0. Hypothèses provisoires (NON validées par l'utilisateur)

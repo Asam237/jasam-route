@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { firebaseConfigured } from "./config";
+import { serverConfigured } from "./config";
 import type { Role, UserProfile } from "./types";
 import type { SessionUser } from "./session";
 import { reportError } from "./errors";
@@ -13,7 +13,7 @@ interface AuthState {
   user: SessionUser | null;
   role: Role;
   profile: UserProfile | null;
-  /** true si l'utilisateur a un compte e-mail (pas seulement anonyme). */
+  /** true si l'utilisateur a un compte Telegram (pas seulement anonyme). */
   hasAccount: boolean;
   session: () => Promise<SessionModule>;
 }
@@ -24,21 +24,18 @@ let sessionPromise: Promise<SessionModule> | null = null;
 const loadSession = () => (sessionPromise ??= import("./session"));
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [ready, setReady] = useState(!firebaseConfigured);
+  const [ready, setReady] = useState(!serverConfigured);
   const [user, setUser] = useState<SessionUser | null>(null);
   const [role, setRole] = useState<Role>("driver");
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const lastClaimsAt = useRef<number | null>(null);
-  const roleRef = useRef(role);
-  roleRef.current = role;
   const lastUid = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!firebaseConfigured) return;
+    if (!serverConfigured) return;
     let unsubSession: (() => void) | undefined;
     let cancelled = false;
 
-    // On laisse d'abord le premier écran s'afficher, puis on charge Firebase.
+    // On laisse d'abord le premier écran s'afficher, puis on charge le compte.
     const start = () =>
       loadSession()
         .then((s) => {
@@ -64,7 +61,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // Profil Firestore + rafraîchissement des droits quand un admin change le rôle.
+  // Profil du serveur ; le rôle arrive par la même réponse et passe par watchSession.
   useEffect(() => {
     // Jamais le profil d'un compte précédent sous le compte courant.
     setProfile(null);
@@ -81,14 +78,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let unsub: (() => void) | undefined;
     let unsubInfo: (() => void) | undefined;
     let cancelled = false;
-    let cancelRefresh: (() => void) | undefined;
     let latest: UserProfile | null = null;
     const sync = () =>
       void import("./db")
         .then((db) => (cancelled ? undefined : db.syncDriverInfo(uid, latest)))
         .catch((e) => reportError(e, "sync driver info"));
 
-    lastClaimsAt.current = null;
     loadSession().then((s) => {
       if (cancelled) return;
       unsubInfo = subscribeDriverInfo(() => {
@@ -100,33 +95,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setProfile(p);
         cacheProfile(uid, p);
         if (p) sync();
-        // `role` et `claimsUpdatedAt` sont recopiés dans le profil par la Cloud Function setUserRole.
-        const at = p?.claimsUpdatedAt?.toMillis() ?? 0;
-        const mismatch = (p?.role ?? "driver") !== roleRef.current;
-        if (at !== lastClaimsAt.current && (mismatch || lastClaimsAt.current !== null)) {
-          cancelRefresh?.();
-          // Retrait d'un avocat : la session est révoquée, ses envois en attente passent d'abord.
-          if (roleRef.current === "lawyer" && (p?.role ?? "driver") === "driver") cancelRefresh = s.refreshClaimsWhenSent(uid);
-          else s.refreshClaims().catch((e) => reportError(e, "refresh claims"));
-        }
-        lastClaimsAt.current = at;
       });
     });
     return () => {
       cancelled = true;
       unsub?.();
       unsubInfo?.();
-      cancelRefresh?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.uid]);
+  }, [user?.uid, user?.isAnonymous]);
 
   const session = useCallback(() => loadSession(), []);
 
   const value = useMemo<AuthState>(
     () => ({
       ready,
-      configured: firebaseConfigured,
+      configured: serverConfigured,
       user,
       role,
       profile,

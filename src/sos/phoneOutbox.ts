@@ -1,14 +1,14 @@
 /**
  * Numéro ajouté ou corrigé après le SOS (IndexedDB `jasam-outbox`, une entrée par SOS).
  * La boucle « documents » de l'envoi l'écrit après la confirmation du SOS, puis supprime l'entrée.
- * Entrée absente : rien n'attend. Aucun import Firebase.
+ * Entrée absente : rien n'attend.
  */
 import { getPendingSos, table } from "@/audio/queue";
 import { toIntl } from "@/lib/phone";
 
 export interface PhoneEntry {
   sosId: string;
-  /** Au format de firestore.rules. */
+  /** Au format admis par le serveur. */
   telephone: string;
   /** Compte du SOS ; null tant que le SOS n'est pas sur le serveur. */
   uid: string | null;
@@ -87,7 +87,7 @@ export async function bindPhone(sosId: string, uid: string): Promise<void> {
 }
 
 /** `change` ne s'applique que si aucune saisie plus récente n'a remplacé `sent`. */
-async function ifCurrent(sent: PhoneEntry, change: (current: PhoneEntry) => Promise<void>) {
+async function ifCurrent(sent: PhoneEntry, change: (current: PhoneEntry) => Promise<unknown>) {
   await locked(async () => {
     const current = await readPhone(sent.sosId);
     if (current && current.createdAt === sent.createdAt) await change(current);

@@ -5,10 +5,7 @@ dev-dist
 .env
 .env.*
 !.env.example
-functions/lib
-functions/node_modules
-functions/.secret.local
-.firebase
-.emulator-data
+.wrangler
+.dev.vars
 *-debug.log
 .DS_Store

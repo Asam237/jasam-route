@@ -114,13 +114,13 @@ export function LogoutButton() {
             <li key={w}>{w}</li>
           ))}
         </ul>
-        <p className="mt-3 text-sm text-ink-600">Votre numéro et votre ville enregistrés sur ce téléphone seront effacés.</p>
+        <p className="mt-3 text-sm text-ink-600">Votre numéro, votre ville et l'historique des contrôles de ce téléphone seront effacés.</p>
       </Modal>
     </>
   );
 }
 
-/** Option B (décision du 2026-12-27) : textes à garder conformes à `functions/src/account.ts`. */
+/** Option B (décision du 2026-12-27) : textes à garder conformes à `worker/src/account.ts`. */
 export function DeletionText({ lawyer }: { lawyer: boolean }) {
   return (
     <div className="space-y-3 text-ink-700">

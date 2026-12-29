@@ -4,7 +4,7 @@ import { useAuth } from "@/lib/auth";
 import { takeSos, watchLawyer } from "@/lib/db";
 import { humanError } from "@/lib/errors";
 import type { LawyerProfile } from "@/lib/types";
-import { takerIdentity } from "./view";
+import { canTake } from "./view";
 
 /** Fiche de l'avocat connecté : `undefined` tant qu'elle n'est pas chargée. */
 export function useLawyerFiche() {
@@ -13,7 +13,7 @@ export function useLawyerFiche() {
   const [error, setError] = useState<unknown>(null);
   useEffect(() => {
     if (!user) return;
-    return watchLawyer(user.uid, setLawyer, (e) => {
+    return watchLawyer(user.uid, (l) => (setLawyer(l), setError(null)), (e) => {
       setError(e);
       setLawyer(null);
     });
@@ -25,13 +25,13 @@ export function useTake(lawyer: LawyerProfile | null | undefined) {
   const { user, role } = useAuth();
   const toast = useToast();
   const [taking, setTaking] = useState<string | null>(null);
-  const identity = takerIdentity(lawyer, role, user);
+  const allowed = canTake(lawyer, role, user);
 
   const take = async (sosId: string): Promise<boolean> => {
-    if (!identity) return false;
+    if (!allowed) return false;
     setTaking(sosId);
     try {
-      await takeSos(sosId, identity, { readFirst: role === "admin" });
+      await takeSos(sosId);
       toast.success("Dossier pris. Écoutez l'audio puis appelez le conducteur.");
       return true;
     } catch (err) {
@@ -43,7 +43,7 @@ export function useTake(lawyer: LawyerProfile | null | undefined) {
   };
 
   /** Pourquoi le bouton est inactif, à afficher près de lui. */
-  const blocked = identity ? null : lawyer === undefined ? "Chargement de votre fiche…" : "Votre fiche avocat validée est nécessaire pour prendre un SOS.";
+  const blocked = allowed ? null : lawyer === undefined ? "Chargement de votre fiche…" : "Votre fiche avocat validée est nécessaire pour prendre un SOS.";
 
   return { take, taking, blocked };
 }

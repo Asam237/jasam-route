@@ -1,13 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { BadgeCheck, Clock, Mail, Mic, Scale, Smartphone, UserRound, ServerOff, ShieldCheck } from "lucide-react";
+import { BadgeCheck, Clock, Mic, Scale, Send, Smartphone, UserRound, ServerOff, ShieldCheck } from "lucide-react";
 import { resolveDriverInfo, saveDriverInfo, useDriverInfo, villeAConfirmer, type ResolvedDriver } from "@/lib/driverInfo";
 import { PHONE_ERROR, VILLE_A_CONFIRMER, VilleSelect } from "@/components/PrepCard";
 import { useAuth } from "@/lib/auth";
 import { Alert, Badge, Button, Card, Input, Modal, PageHeader, Select, Skeleton } from "@/components/ui";
 import { MicTest } from "@/components/MicTest";
 import { DeleteAccount, LogoutButton } from "@/components/AccountActions";
-import { TelegramAlerts } from "@/components/TelegramAlerts";
 import { useToast } from "@/components/toast";
 import { humanError, reportError } from "@/lib/errors";
 import { CITIES, type LawyerProfile } from "@/lib/types";
@@ -16,8 +15,6 @@ import { useInstall } from "@/lib/hooks";
 
 type Db = typeof import("@/lib/db");
 const loadDb = (): Promise<Db> => import("@/lib/db");
-
-const TELEGRAM_BOT = import.meta.env.VITE_TELEGRAM_BOT_USERNAME as string | undefined;
 
 function Section({ title, icon, children, delay = 0 }: { title: string; icon: React.ReactNode; children: React.ReactNode; delay?: number }) {
   return (
@@ -115,7 +112,7 @@ function ProfileForm() {
         tone: "info",
         text: navigator.onLine
           ? "Conservé sur ce téléphone. Envoi au serveur en cours."
-          : "Conservé sur ce téléphone. Sera enregistré au retour du réseau.",
+          : "Conservé sur ce téléphone. Sera enregistré au retour du réseau, si l'application reste ouverte.",
       });
       saved.then(() => setStatus(done), failed);
     } catch (err) {
@@ -290,7 +287,10 @@ function LawyerSection() {
         )}
         {lawyer.verifie && (
           <>
-            <TelegramAlerts lawyer={lawyer} bot={TELEGRAM_BOT} />
+            <p className="rounded-2xl bg-ink-50 p-4 text-sm text-ink-700">
+              Quand vous êtes disponible, votre compte Telegram reçoit les SOS de {lawyer.ville}, puis ceux de tout le Cameroun quand la ville
+              n'est pas connue ou qu'aucun avocat n'y est joint. Ne bloquez pas le bot.
+            </p>
             <Link to="/avocat" className="inline-block">
               <Button icon={<Scale className="h-4 w-4" />}>Ouvrir l'espace avocat</Button>
             </Link>
@@ -310,7 +310,7 @@ function AdminClaim() {
     try {
       const db = await loadDb();
       await db.claimAdmin();
-      await (await session()).refreshClaims();
+      await (await session()).refreshRole();
       toast.success("Accès administrateur activé.");
     } catch (err) {
       toast.error(humanError(err));
@@ -320,7 +320,7 @@ function AdminClaim() {
   };
   return (
     <Section title="Accès administrateur" icon={<ShieldCheck className="h-5 w-5" />}>
-      <p className="mb-4 text-sm text-ink-600">Réservé aux adresses e-mail déclarées dans la configuration du serveur (ADMIN_EMAILS).</p>
+      <p className="mb-4 text-sm text-ink-600">Réservé aux comptes Telegram déclarés dans la configuration du serveur (ADMIN_TELEGRAM_IDS).</p>
       <Button variant="outline" loading={loading} onClick={claim}>
         Activer l'accès admin
       </Button>
@@ -376,7 +376,7 @@ export default function Profile() {
           ) : hasAccount ? (
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <p className="font-semibold text-ink-900">{user?.email}</p>
+                <p className="font-semibold text-ink-900">{user?.name || "Compte Telegram"}</p>
                 <p className="text-sm text-ink-500">
                   {role === "admin" ? "Administrateur" : role === "lawyer" ? "Avocat partenaire" : "Conducteur"}
                 </p>
@@ -389,7 +389,7 @@ export default function Profile() {
                 Le compte est facultatif. Il permet de retrouver vos SOS sur un autre téléphone{user ? " (vos SOS actuels y seront rattachés)" : ""}.
               </p>
               <Link to="/connexion?next=/profil">
-                <Button icon={<Mail className="h-4 w-4" />}>Se connecter par e-mail</Button>
+                <Button icon={<Send className="h-4 w-4" />}>Se connecter avec Telegram</Button>
               </Link>
             </div>
           )}

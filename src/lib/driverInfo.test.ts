@@ -1,25 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { UserProfile } from "./types";
 
-const fs = vi.hoisted(() => ({
-  setDoc: vi.fn(),
-  updateDoc: vi.fn(),
-  currentUser: { uid: "u1" } as { uid: string } | null,
-  remoteDelete: vi.fn(),
+const api = vi.hoisted(() => ({
+  request: vi.fn(),
+  account: { uid: "u1" } as { uid: string } | null,
   ensureUser: vi.fn(),
 }));
 
-vi.mock("firebase/firestore", () => ({
-  doc: (_db: unknown, ...path: string[]) => path.join("/"),
-  setDoc: fs.setDoc,
-  updateDoc: fs.updateDoc,
-  serverTimestamp: () => "ts",
-}));
-vi.mock("firebase/storage", () => ({}));
-vi.mock("firebase/functions", () => ({ httpsCallable: () => fs.remoteDelete }));
-vi.mock("./firebase", () => ({ fb: () => ({ db: {}, functions: {}, auth: { currentUser: fs.currentUser } }) }));
-vi.mock("./config", () => ({ firebaseConfigured: true }));
-vi.mock("./session", () => ({ ensureUser: fs.ensureUser }));
+vi.mock("./api", () => ({ request: api.request, send: vi.fn(), untilReachable: (_key: string, op: () => Promise<unknown>) => op() }));
+vi.mock("./account", () => ({ currentAccount: () => api.account }));
+vi.mock("./live", () => ({ watch: vi.fn() }));
+vi.mock("./config", () => ({ serverConfigured: true }));
+vi.mock("./session", () => ({ ensureUser: api.ensureUser }));
 vi.mock("./errors", () => ({ reportError: vi.fn() }));
 
 type Info = typeof import("./driverInfo");
@@ -39,7 +31,7 @@ let info: Info;
 let db: Db;
 
 const consented = { consentAt: null } as unknown as UserProfile;
-const denied = () => Promise.reject(Object.assign(new Error("denied"), { code: "permission-denied" }));
+const sent = () => (api.request.mock.lastCall?.[2] as { json: object }).json;
 const never = () => new Promise<void>(() => undefined);
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
@@ -47,11 +39,9 @@ beforeEach(async () => {
   store.clear();
   vi.stubGlobal("localStorage", storage);
   vi.resetModules();
-  fs.currentUser = { uid: "u1" };
-  fs.setDoc.mockReset().mockResolvedValue(undefined);
-  fs.updateDoc.mockReset().mockResolvedValue(undefined);
-  fs.remoteDelete.mockReset().mockResolvedValue({ data: { ok: true } });
-  fs.ensureUser.mockReset().mockImplementation(async () => fs.currentUser);
+  api.account = { uid: "u1" };
+  api.request.mockReset().mockResolvedValue({ ok: true });
+  api.ensureUser.mockReset().mockImplementation(async () => api.account);
   info = await import("./driverInfo");
   db = await import("./db");
 });
@@ -174,7 +164,7 @@ describe("priorités et comptes", () => {
 
   it("un profil vide n'efface pas la copie", () => {
     info.cacheProfile("u1", { ville: "Kribi" });
-    info.cacheProfile("u2", { role: "driver" });
+    info.cacheProfile("u2", {});
     info.cacheProfile("u2", null);
     expect(info.readDriverInfo()?.uid).toBe("u1");
   });
@@ -191,7 +181,7 @@ describe("synchronisation", () => {
     info.saveDriverInfo({ telephone: "699000000", ville: "Kribi" }, "u1");
     await db.syncDriverInfo("u1", {});
     await db.syncDriverInfo("u1", null);
-    expect(fs.setDoc).not.toHaveBeenCalled();
+    expect(api.request).not.toHaveBeenCalled();
     expect(sosVille(null)).toBe("Kribi");
     expect(info.readDriverInfo()?.pending).toBe(true);
   });
@@ -199,70 +189,51 @@ describe("synchronisation", () => {
   it("avec consentement : écrit sans consentAt, puis marque synchronisé", async () => {
     info.saveDriverInfo({ telephone: "699000000", ville: "Kribi" }, "u1");
     await db.syncDriverInfo("u1", consented);
-    expect(fs.setDoc.mock.calls[0]?.[1]).toEqual({ telephone: "699000000", ville: "Kribi", updatedAt: "ts" });
-    expect(fs.updateDoc).toHaveBeenCalledWith("users/u1", { villeConfirmee: "Kribi" });
+    expect(api.request).toHaveBeenCalledWith("PUT", "profile", { json: { telephone: "699000000", ville: "Kribi", villeConfirmee: "Kribi" } });
     expect(info.readDriverInfo()?.pending).toBe(false);
   });
 
   it("n'écrit pas la valeur d'un autre compte", async () => {
     info.saveDriverInfo({ ville: "Kribi" }, "u2");
     await db.syncDriverInfo("u1", consented);
-    expect(fs.setDoc).not.toHaveBeenCalled();
+    expect(api.request).not.toHaveBeenCalled();
   });
 
   it("hors ligne : reste en attente, sans écritures répétées", async () => {
-    fs.setDoc.mockImplementation(never);
-    fs.updateDoc.mockImplementation(never);
+    api.request.mockImplementation(never);
     info.saveDriverInfo({ ville: "Kribi" }, "u1");
     void db.syncDriverInfo("u1", consented);
     void db.syncDriverInfo("u1", consented);
     await flush();
-    expect(fs.setDoc).toHaveBeenCalledTimes(1);
-    // La confirmation est mise en file avec le profil, sans attendre son accusé.
-    expect(fs.updateDoc).toHaveBeenCalledTimes(1);
+    expect(api.request).toHaveBeenCalledTimes(1);
     expect(info.readDriverInfo()?.pending).toBe(true);
     expect(sosVille(consented)).toBe("Kribi");
   });
 
-  it("villeConfirmee refusée : le profil passe et la confirmation reste sur le téléphone", async () => {
-    fs.updateDoc.mockImplementation(denied);
+  it("refus du serveur : reste en attente, sans nouvel essai dans la session", async () => {
+    api.request.mockRejectedValue(new Error("denied"));
     info.saveDriverInfo({ ville: "Douala" }, "u1");
     await db.syncDriverInfo("u1", consented);
-    await flush();
-    const server: UserProfile = { ...consented, ville: "Douala" };
-    info.cacheProfile("u1", server);
-    expect(info.readDriverInfo()?.pending).toBe(false);
-    expect(sosVille(server)).toBe("Douala");
-    await db.syncDriverInfo("u1", server);
-    expect(fs.updateDoc).toHaveBeenCalledTimes(1);
-  });
-
-  it("renvoie la confirmation manquante à la session suivante, une seule fois", async () => {
-    info.saveDriverInfo({ ville: "Douala" }, "u1");
-    info.markDriverInfoSynced(info.readDriverInfo()!.updatedAt);
-    const server: UserProfile = { ...consented, ville: "Douala" };
-    await db.syncDriverInfo("u1", server);
-    await db.syncDriverInfo("u1", server);
-    expect(fs.updateDoc).toHaveBeenCalledTimes(1);
+    await db.syncDriverInfo("u1", consented);
+    expect(api.request).toHaveBeenCalledTimes(1);
+    expect(info.readDriverInfo()?.pending).toBe(true);
   });
 });
 
 describe("saveProfile", () => {
   const form = { nom: " A ", telephone: "6 99 00 00 00", plaque: "lt 1", ville: "" };
 
-  it("n'attribue pas Douala et n'envoie pas villeConfirmee avec le reste", async () => {
+  it("n'attribue pas Douala à la place du conducteur", async () => {
     await db.saveProfile(form, true);
-    const sent = fs.setDoc.mock.calls[0]?.[1];
-    expect(sent).toMatchObject({ nom: "A", telephone: "699000000", plaque: "LT 1", ville: "", consentAt: "ts" });
-    expect(sent).not.toHaveProperty("villeConfirmee");
+    expect(sent()).toEqual({ nom: "A", telephone: "699000000", plaque: "LT 1", ville: "", villeConfirmee: "", consent: true });
     expect(info.readDriverInfo()?.pending).toBe(false);
   });
 
   it("ville absente : ni écrite au serveur ni confirmée", async () => {
     info.cacheProfile("u1", { telephone: "611111111", ville: "Douala" });
     await db.saveProfile({ ...form, ville: undefined }, true);
-    expect(fs.setDoc.mock.calls[0]?.[1]).not.toHaveProperty("ville");
-    expect(fs.updateDoc).not.toHaveBeenCalled();
+    expect(sent()).not.toHaveProperty("ville");
+    expect(sent()).not.toHaveProperty("villeConfirmee");
     expect(info.readDriverInfo()).toMatchObject({ telephone: "699000000", ville: "Douala", villeConfirmee: "", pending: false });
     expect(sosVille({ ville: "Douala" })).toBe("");
   });
@@ -280,14 +251,9 @@ describe("saveProfile", () => {
     expect(info.readDriverInfo()).toMatchObject({ ville: "", pending: true });
   });
 
-  it("réussit malgré le refus de villeConfirmee", async () => {
-    fs.updateDoc.mockImplementation(denied);
-    await expect(db.saveProfile({ ...form, ville: "Kribi" }, false)).resolves.toBeUndefined();
-  });
-
   it("serveur injoignable : la saisie est déjà sur le téléphone", async () => {
-    fs.currentUser = null;
-    fs.ensureUser.mockRejectedValue(new Error("offline"));
+    api.account = null;
+    api.ensureUser.mockRejectedValue(new Error("offline"));
     await expect(db.saveProfile(form, true)).rejects.toThrow("offline");
     expect(info.readDriverInfo()).toMatchObject({ telephone: "699000000", pending: true, uid: null });
   });
@@ -296,17 +262,16 @@ describe("saveProfile", () => {
 describe("suppression du compte et avocat", () => {
   it("efface le téléphone après succès seulement", async () => {
     info.saveDriverInfo({ telephone: "699000000" }, "u1");
-    fs.remoteDelete.mockRejectedValueOnce(new Error("offline"));
+    api.request.mockRejectedValueOnce(new Error("offline"));
     await expect(db.deleteMyAccount()).rejects.toThrow();
     expect(info.readDriverInfo()).not.toBeNull();
-    await expect(db.deleteMyAccount()).resolves.toEqual({ ok: true });
+    await expect(db.deleteMyAccount()).resolves.toBeUndefined();
     expect(info.readDriverInfo()).toBeNull();
   });
 
   it("la ville d'un avocat reste obligatoire", async () => {
     await expect(db.applyAsLawyer({ nom: "A", telephone: "699000000", ville: "", barreau: "1" })).rejects.toThrow();
-    await expect(db.updateLawyer("u1", { ville: "" })).rejects.toThrow();
-    expect(fs.setDoc).not.toHaveBeenCalled();
-    expect(fs.updateDoc).not.toHaveBeenCalled();
+    await expect(db.updateLawyer({ ville: "" })).rejects.toThrow();
+    expect(api.request).not.toHaveBeenCalled();
   });
 });

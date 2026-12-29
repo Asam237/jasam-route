@@ -4,21 +4,18 @@ import { useToast } from "@/components/toast";
 import { saveNotes, watchLawyerNote } from "@/lib/db";
 import { humanError } from "@/lib/errors";
 
-/** Au-delà, l'écriture reste en attente sur l'appareil : l'écran est libéré. */
+/** Au-delà, l'envoi continue en arrière-plan : l'écran est libéré. */
 const SAVE_WAIT_MS = 5_000;
 
-/**
- * Notes de l'avocat (`lawyer_notes`, lisibles par lui seul). `legacy` : notes écrites auparavant
- * dans le SOS, reprises tant qu'aucune note n'est rangée au nouvel endroit.
- */
-export function Notes({ sosId, uid, legacy }: { sosId: string; uid: string; legacy?: string }) {
+/** Notes de l'avocat, lisibles par lui seul. */
+export function Notes({ sosId }: { sosId: string }) {
   const toast = useToast();
   const [stored, setStored] = useState<string | null | undefined>(undefined);
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => watchLawyerNote(sosId, uid, setStored, setError), [sosId, uid]);
+  useEffect(() => watchLawyerNote(sosId, (t) => (setStored(t), setError(null)), setError), [sosId]);
 
   if (error) return <Alert tone="danger">Notes indisponibles. {humanError(error)}</Alert>;
   if (stored === undefined) {
@@ -30,19 +27,19 @@ export function Notes({ sosId, uid, legacy }: { sosId: string; uid: string; lega
     );
   }
 
-  const value = draft ?? stored ?? (typeof legacy === "string" ? legacy : "");
+  const value = draft ?? stored ?? "";
 
   const save = async () => {
     setSaving(true);
     try {
-      const written = saveNotes(sosId, uid, value);
+      const written = saveNotes(sosId, value);
       const late = await Promise.race([
         written.then(() => false),
         new Promise<boolean>((resolve) => setTimeout(() => resolve(true), SAVE_WAIT_MS)),
       ]);
       if (late) {
         written.catch((e) => toast.error(humanError(e)));
-        toast.info("Notes pas encore envoyées : elles partiront au retour du réseau.");
+        toast.info("Notes pas encore envoyées : gardez l'application ouverte, elles partiront au retour du réseau.");
       } else toast.success("Notes enregistrées.");
     } catch (err) {
       toast.error(humanError(err));

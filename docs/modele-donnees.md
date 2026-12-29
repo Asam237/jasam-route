@@ -1,5 +1,7 @@
 # Modèle de données : JASAM-ROUTE
 
+> **Remplacé le 2026-12-28 par Cloudflare D1 (ADR-009 de `docs/architecture.md`).** Le schéma en vigueur est `worker/migrations/0001_init.sql`, commenté ; le résumé est dans `docs/documentation.md` §6. Restent valables ici : les décisions (§0) et les stockages du téléphone (§2.7 à 2.9). Le reste, propre à Firestore, est gardé pour l'historique.
+
 Statut : brouillon à valider avant l'étape 6 (sécurité). Date : 2026-12-25.
 
 Sources : `docs/architecture.md`, `docs/specs-fonctionnelles.md`, `docs/direction-artistique.md`, `docs/avancement.md` et lecture du code. Rien n'a été exécuté, aucun projet Firebase réel n'a été contacté, aucune règle ni aucun index n'a été modifié. Les règles et index ci-dessous sont des propositions.

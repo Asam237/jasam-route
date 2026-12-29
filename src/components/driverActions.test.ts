@@ -8,7 +8,6 @@ vi.mock("@/sos/vigilance", () => ({ useVigilance: () => ({ phase: "idle" }), has
 
 const { phoneStep, SosPhoneView } = await import("./SosPhone");
 const { DeletionText, UnsentChoice, logoutWarnings, needsChoice } = await import("./AccountActions");
-const { TelegramView, localExpiry } = await import("./TelegramAlerts");
 
 const html = (node: Parameters<typeof renderToStaticMarkup>[0]) => renderToStaticMarkup(node).replace(/&#x27;/g, "'");
 const entry = (state: "pending" | "failed", reason?: "closed" | "refused") => ({
@@ -97,42 +96,5 @@ describe("déconnexion et suppression", () => {
     for (const text of ["votre position", "l'audio de vos SOS", "la ville, la date", "les notes de l'avocat", "pas anonymes"]) {
       expect(markup).toContain(text);
     }
-  });
-});
-
-describe("Telegram", () => {
-  const view = (patch: object) =>
-    html(
-      createElement(TelegramView, {
-        ville: "Kribi",
-        linked: false,
-        bot: "bot",
-        pending: null,
-        now: 1000,
-        busy: false,
-        error: null,
-        onCreate: () => 0,
-        onUnlink: () => 0,
-        ...patch,
-      }),
-    );
-
-  it("lien à ouvrir en conversation privée, puis expiré", () => {
-    const pending = { code: "abc", expiresAt: 2000, linkedBefore: null };
-    expect(view({ pending })).toContain('href="https://t.me/bot?start=abc"');
-    expect(view({ pending })).toContain("conversation privée");
-    expect(view({ pending, now: 2000 })).toContain("Ce lien a expiré");
-    expect(view({ pending, now: 2000 })).not.toContain("t.me");
-  });
-
-  it("relié : changer ou délier", () => {
-    expect(view({ linked: true })).toContain("Changer de Telegram");
-    expect(view({ linked: true })).toContain("Délier Telegram");
-    expect(view({})).toContain("Relier Telegram");
-  });
-
-  it("horloge déréglée : le lien n'est pas déclaré expiré d'emblée", () => {
-    expect(localExpiry(5000, 1_000_000)).toBe(1_000_000 + 15 * 60_000);
-    expect(localExpiry(1_060_000, 1_000_000)).toBe(1_060_000);
   });
 });

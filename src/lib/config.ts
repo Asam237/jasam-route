@@ -1,31 +1,12 @@
-// Aucun import Firebase ici : ce module est chargé par l'écran d'accueil, qui doit rester léger.
+// Aucun import lourd ici : ce module est chargé par l'écran d'accueil.
 
-const env = import.meta.env;
+/** Le site et le serveur ont la même adresse. `VITE_SERVER=off` : version sans serveur (recherche et enregistrement local). */
+export const serverConfigured = import.meta.env.VITE_SERVER !== "off";
 
-export const firebaseConfig = {
-  apiKey: env.VITE_FIREBASE_API_KEY as string | undefined,
-  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined,
-  projectId: env.VITE_FIREBASE_PROJECT_ID as string | undefined,
-  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined,
-  messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined,
-  appId: env.VITE_FIREBASE_APP_ID as string | undefined,
-};
+/** Bot Telegram qui donne les codes de connexion et envoie les alertes (sans @). */
+export const telegramBot = (import.meta.env.VITE_TELEGRAM_BOT_USERNAME as string | undefined)?.trim() || undefined;
 
-export const useEmulators = env.VITE_USE_EMULATORS === "true";
-
-export const firebaseConfigured = Boolean(
-  firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.storageBucket && firebaseConfig.appId,
-);
-
-export const functionsRegion = (env.VITE_FUNCTIONS_REGION as string | undefined) || "europe-west1";
-export const appCheckSiteKey = env.VITE_APPCHECK_SITE_KEY as string | undefined;
-
-/** URL publique de la base d'infractions publiée par l'admin. */
+/** Base d'infractions publiée par l'admin. */
 export function publishedInfractionsUrl(): string | null {
-  if (!firebaseConfigured) return null;
-  const path = encodeURIComponent("public/infractions.json");
-  const base = useEmulators
-    ? `http://127.0.0.1:9199/v0/b/${firebaseConfig.storageBucket}/o/`
-    : `https://firebasestorage.googleapis.com/v0/b/${firebaseConfig.storageBucket}/o/`;
-  return `${base}${path}?alt=media`;
+  return serverConfigured ? "/api/infractions.json" : null;
 }

@@ -1,7 +1,7 @@
 /**
  * Numéro et ville du conducteur, conservés sur le téléphone (architecture §6.1).
  * Lecture synchrone : le SOS n'attend ni le réseau ni le profil serveur.
- * Aucune fonction ne lève d'exception à cause du stockage. Aucun import Firebase.
+ * Aucune fonction ne lève d'exception à cause du stockage.
  */
 import { useSyncExternalStore } from "react";
 import { CITIES, type UserProfile } from "./types";

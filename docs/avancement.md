@@ -13,9 +13,10 @@ Demande initiale (2026-12-25) : « je veux que tu facilite cet application en la
 | 5 | Base de données | database-engineer | Rédigé, points 1 à 4 du §8 validés ; 5 à 7 vus à l'étape 6 | `docs/modele-donnees.md` |
 | 6 | Sécurité | auth-security | Rédigé et validé le 2026-12-27 (Q1 à Q7) ; Q8 : personne à désigner | `docs/securite.md` |
 | 7 | Développement | backend-developer, frontend-developer | En cours : T1 (socle de tests, fait), T2, T3 et déclenchement (envoi du SOS, faits, 249 tests au vert), T4 et T7 (récupération de l’audio, faits, non essayés sur téléphone), T10 (alerte serveur, écrite et testée, non déployée), T13 et T17 (états du SOS, barre SOS, intégrés), T20 en partie (composants communs, fait), T9 (numéro et ville, écrite et testée), T5 et T6 (sauvegarde de l'audio, faits, non branchés), T18 et T19 (accueil, profil, faits) ; T16 (barre de contrôle, erreur générale et profil sans ville, faits) ; reste l’écran « audio récupéré » et la mise à jour multi-onglets, après T7. S1 (règles A, écrites, non déployées ; 62 tests réussis sur émulateurs, Storage compris) ; S2, S3, S4, S6 et S8 côté serveur (écrits, 110 tests simulés au vert, non déployés) ; D1 à D6 côté serveur (faits) ; S5 avec T11 et T12 (écrans avocat et admin, faits, non vus à l'écran) ; T16 (écran « audio récupéré », fait, vérifié dans Chrome avec micro simulé) ; S7, S9, T14, T15, S6 et S8 (faits et branchés, 490 tests au vert, essayés en partie dans Chrome sur émulateurs) ; reste S11 (règles B) | code |
-| 8 | Tests | qa-testing | En cours (2026-12-27) | `docs/rapport-qa.md` |
+| 8 | Tests | qa-testing, agent principal | Rendu le 2026-12-28 : 2 critiques (A1 = C1, A2 = I3), 1 importante, 1 mineure ; essais sur téléphones à faire | `docs/rapport-qa.md` |
 | 9 | Revue | code-reviewer | Rendue le 2026-12-27 : refusée en l'état (1 critique, 3 importants, 10 mineurs), corrections après l'étape 8 | `docs/revue-code.md` |
-| 10 | Déploiement | devops | À faire | `docs/deploiement.md` |
+| 10 | Déploiement | agent principal | Procédure écrite ; mise en ligne à faire avec le compte de l'utilisateur | `docs/deploiement.md` |
+| 11 | Passage à Cloudflare | agent principal | Développé et testé en local le 2026-12-28, non déployé, sans relecture indépendante | `docs/architecture.md` ADR-009 |
 
 ## Décisions prises
 
@@ -58,10 +59,12 @@ Demande initiale (2026-12-25) : « je veux que tu facilite cet application en la
   7. D7 : `firebase-tools` installé en dépendance de développement (tests des règles).
   D3 à D5 : valeurs de départ, à ajuster pendant le pilote.
 - 2026-12-27, D9 à D12 validés par l'utilisateur :
-  1. D9 : ne plus fermer la session d'un avocat retiré ; les règles coupent son accès. **À faire**, après confirmation par la revue que les règles suffisent.
-  2. D10 : historique des contrôles effacé à la déconnexion. **À faire.**
+  1. D9 : ne plus fermer la session d'un avocat retiré ; les règles coupent son accès. Réglé avec Cloudflare : le serveur relit les droits à chaque demande.
+  2. D10 : historique des contrôles effacé à la déconnexion (fait le 2026-12-28).
   3. D11 : compte supprimé avec un SOS non envoyé : « envoyer d'abord » ou « supprimer aussi », au choix du conducteur (fait).
   4. D12 : un contrôle interrompu doit être terminé avant déconnexion ou suppression du compte (fait).
+
+- 2026-12-28 : « remplace et implemente tout par cloudFlare ». Firebase retiré, connexion des avocats et des administrateurs par le bot Telegram (ADR-009).
 
 ### Hypothèses provisoires (choisies par l'agent principal, NON validées par l'utilisateur)
 
@@ -73,6 +76,17 @@ Demande initiale (2026-12-25) : « je veux que tu facilite cet application en la
 - H6. Stack : React + Vite + Firebase + Cloudflare Pages conservée ; budget 0 F CFA ; pas de fonctionnalité V2.
 
 ## Points ouverts
+
+**À jour au 2026-12-28 :**
+- D13 (critique, C1) : toujours proposer « Nouveau contrôle », même si un ancien SOS n'a pas été terminé, et « Reprendre » pendant 2 heures ? Aucun pilote avant.
+- D14 : clore un dossier rendu par l'avocat quand le conducteur a supprimé son compte ?
+- D15 : interdire à un administrateur sans numéro enregistré de prendre un SOS ?
+- D8 : juriste à désigner.
+- `react-router` 6 : failles signalées par `npm audit`, corrigées seulement en version 7. La redirection après connexion est protégée dans l'application ; passage à la version 7 à prévoir.
+- Points mineurs de `docs/revue-code.md` à revoir sur le nouveau code.
+- Essais sur de vrais téléphones et avec le vrai bot.
+
+**Liste antérieure, écrite pour Firebase (historique) :**
 
 - `CLAUDE.md` décrit encore Next.js alors que la stack Vite est conservée : mise à jour à proposer à l'utilisateur.
 - Le sens de « plus facile » et « plus top » est à préciser (questions de l'étape 1).
@@ -103,3 +117,6 @@ Demande initiale (2026-12-25) : « je veux que tu facilite cet application en la
 - Direction artistique §4.5 (texte sur l'écoute de l'audio) et §4.6 (« État indisponible hors ligne » dans l'historique) à aligner.
 - Revue C1 (critique), à décider : un SOS jamais « terminé » masque le bouton SOS au contrôle suivant. Aucun pilote avant correction.
 - Revue I1 et I3, à corriger ; I2 (`.env.example`) corrigé. m1 et m7 à décider. D9 confirmé par la revue : à faire avec m4 (écrire `verifie: false` en premier).
+- QA A2 (critique) : comptes anonymes en double, audio refusé avec deux onglets. Corriger `ensureUser`, y compris entre onglets.
+- D13 à D15 (questions de la revue) : toujours sans réponse.
+- Projet Firebase : `coursemates-93082` choisi par l'utilisateur le 2026-12-28 (remplacement de ses règles accepté), mais son compte n'y a qu'un accès en lecture. Rien déployé.

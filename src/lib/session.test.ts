@@ -1,30 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { freshPhone } from "@/test/app";
 import { stubBrowser } from "@/test/browser";
-import { settle, START, until } from "@/test/clock";
+import { START, until } from "@/test/clock";
 
-const auth = vi.hoisted(() => ({
-  currentUser: null as { uid: string; isAnonymous: boolean; getIdToken: (force: boolean) => Promise<string> } | null,
-  calls: [] as string[],
-}));
+const auth = vi.hoisted(() => ({ calls: [] as string[], request: vi.fn() }));
 const flush = vi.hoisted(() => vi.fn());
 
-vi.mock("firebase/auth", () => ({
-  signOut: async () => {
-    auth.calls.push("signOut");
-    auth.currentUser = null;
-  },
-  signInWithEmailLink: async () => void auth.calls.push("signIn"),
-}));
-vi.mock("firebase/firestore", () => ({
-  terminate: async () => void auth.calls.push("terminate"),
-  clearIndexedDbPersistence: async () => void auth.calls.push("clearPersistence"),
-}));
-vi.mock("./firebase", () => ({ fb: () => ({ auth: { ...auth, authStateReady: async () => undefined }, db: {} }) }));
+vi.mock("./api", () => ({ request: auth.request }));
+vi.mock("./live", () => ({ watch: vi.fn(), clearLiveCache: async () => void auth.calls.push("clearCache") }));
 vi.mock("./errors", () => ({ reportError: vi.fn() }));
 vi.mock("@/sos/uploader", () => ({ flushUploads: flush }));
 
 let browser: ReturnType<typeof stubBrowser>;
+let account: typeof import("./account");
 let session: typeof import("./session");
 let queue: typeof import("@/audio/queue");
 let outbox: typeof import("@/sos/phoneOutbox");
@@ -34,7 +22,6 @@ let history: typeof import("./history");
 const storage = new Map<string, string>();
 const replace = vi.fn();
 const deleteCache = vi.fn(async () => true);
-const refreshed = vi.fn(async () => "token");
 
 beforeEach(async () => {
   freshPhone();
@@ -48,17 +35,18 @@ beforeEach(async () => {
   vi.stubGlobal("caches", { delete: deleteCache });
   Object.assign(window, { location: { replace } });
   auth.calls = [];
-  auth.currentUser = { uid: "u1", isAnonymous: false, getIdToken: refreshed };
+  auth.request.mockReset().mockImplementation(async (_method: string, path: string) => void auth.calls.push(path));
   flush.mockReset().mockResolvedValue(undefined);
   replace.mockClear();
   deleteCache.mockClear();
-  refreshed.mockClear();
   queue = await import("@/audio/queue");
   outbox = await import("@/sos/phoneOutbox");
   controls = await import("@/audio/controlBuffer");
   info = await import("./driverInfo");
   history = await import("./history");
+  account = await import("./account");
   session = await import("./session");
+  await account.setAccount({ token: "tok1", uid: "u1", anonymous: false, name: "Awa", role: "driver" });
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -87,12 +75,13 @@ describe("déconnexion", () => {
   it("tente l'envoi, efface le numéro jamais envoyé et garde le SOS non envoyé", async () => {
     await sos("s1");
     await typeNumbers();
-    storage.set("jasam.loginEmail", "a@b.cm");
     flush.mockImplementation(async () => void auth.calls.push("flush"));
+    await history.addControl({ id: "c1", startedAt: START });
     await session.signOut();
-    expect(auth.calls.slice(-2)).toEqual(["flush", "signOut"]);
+    expect(await history.listControls()).toEqual([]); // D10
+    expect(auth.calls.slice(-2)).toEqual(["flush", "logout"]);
     expect(info.readDriverInfo()).toBeNull();
-    expect(storage.has("jasam.loginEmail")).toBe(false);
+    expect(account.currentAccount()).toBeNull();
     expect(await outbox.listPhones()).toEqual([]);
     expect(await queue.listPendingSos()).toHaveLength(1);
     expect(await queue.listPendingChunks()).toHaveLength(1);
@@ -102,27 +91,33 @@ describe("déconnexion", () => {
     browser.navigator.onLine = false;
     await session.signOut();
     expect(flush).not.toHaveBeenCalled();
-    expect(auth.calls).toEqual(["signOut"]);
+    expect(auth.calls).toEqual([]);
+    expect(account.currentAccount()).toBeNull();
   });
 });
 
-describe("retrait d'un avocat", () => {
-  it("ne rafraîchit le jeton qu'une fois ses envois partis", async () => {
-    await sos("s1", "u1");
-    session.refreshClaimsWhenSent("u1");
-    await settle();
-    expect(refreshed).not.toHaveBeenCalled();
-    for (const c of await queue.listPendingChunks("s1")) await queue.removeChunk(c);
-    await settle();
-    expect(refreshed).not.toHaveBeenCalled(); // direct encore ouvert : d'autres segments peuvent venir
-    await queue.removeSos("s1");
-    await until(() => refreshed.mock.calls.length === 1, "jeton rafraîchi");
+describe("connexion", () => {
+  const me = { anonymous: false, name: "Me Ngo", role: "lawyer", profile: null };
+  const answer = (login: { uid: string; token: string | null }) =>
+    auth.request.mockImplementation(async (_m: string, path: string) => (auth.calls.push(path), path === "login" ? login : { ...me, uid: login.uid }));
+
+  it("compte rattaché : même jeton, SOS en attente envoyés d'abord", async () => {
+    await account.setAccount({ token: "anon", uid: "a1", anonymous: true, name: null, role: "driver" });
+    flush.mockImplementation(async () => void auth.calls.push("flush"));
+    answer({ uid: "a1", token: null });
+    await session.completeLogin("ABCD-2345");
+    await until(() => auth.calls.length === 4, "reprise des envois");
+    expect(auth.calls).toEqual(["flush", "login", "me", "flush"]);
+    expect(account.currentAccount()).toEqual({ token: "anon", uid: "a1", anonymous: false, name: "Me Ngo", role: "lawyer" });
   });
 
-  it("rafraîchit aussitôt quand rien n'attend pour ce compte", async () => {
-    await sos("s1", "autre");
-    session.refreshClaimsWhenSent("u1");
-    await until(() => refreshed.mock.calls.length === 1, "jeton rafraîchi");
+  it("compte existant : nouveau jeton ; code refusé : rien ne change", async () => {
+    answer({ uid: "u9", token: "neuf" });
+    await session.completeLogin("ABCD-2345");
+    expect(account.currentAccount()).toMatchObject({ token: "neuf", uid: "u9" });
+    auth.request.mockRejectedValue(Object.assign(new Error("non"), { code: "invalid-argument" }));
+    await expect(session.completeLogin("x")).rejects.toThrow();
+    expect(account.currentAccount()).toMatchObject({ token: "neuf" });
   });
 });
 
@@ -134,7 +129,6 @@ describe("suppression du compte", () => {
     await history.addControl({ id: "c1", startedAt: START });
     await controls.openControl("c1", { startedAt: Date.now(), authority: null });
     await controls.writeSegment("c1", { idx: 0, ...segment, startedAt: Date.now() - 30_000, complete: true });
-    storage.set("jasam.loginEmail", "a@b.cm");
   }
 
   async function expectPurged() {
@@ -142,7 +136,7 @@ describe("suppression du compte", () => {
     expect(await outbox.listPhones()).toEqual([]);
     expect(await history.listControls()).toEqual([]);
     expect(storage.size).toBe(0);
-    expect(auth.calls).toEqual(["signOut", "terminate", "clearPersistence"]);
+    expect(auth.calls).toEqual(["clearCache"]);
     expect(deleteCache).toHaveBeenCalledWith("osm-tiles");
     expect(replace).toHaveBeenCalledWith("/");
   }

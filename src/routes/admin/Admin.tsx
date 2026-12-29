@@ -249,7 +249,6 @@ function LawyersTab() {
         </p>
         <div className="mt-1 flex flex-wrap gap-1.5">
           {r.verifie && (r.disponible ? <Badge tone="success">Disponible</Badge> : <Badge>Indisponible</Badge>)}
-          {r.verifie && (r.telegramChatId ? <Badge tone="info">Telegram</Badge> : <Badge tone="warning">Sans Telegram</Badge>)}
           {!r.verifie && r.createdAt && (
             <Badge>
               <Clock className="h-3 w-3" /> {formatDateTime(r.createdAt.toDate())}

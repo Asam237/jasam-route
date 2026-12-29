@@ -233,7 +233,7 @@ export function Dossier({ sos }: { sos: SosAlert }) {
           {/* Les notes exigent le rôle avocat : un admin qui a pris le dossier n'y a pas accès. */}
           {mine && role === "lawyer" && user && (
             <Card className="animate-fade-up p-5">
-              <Notes sosId={id} uid={user.uid} legacy={sos.notes} />
+              <Notes sosId={id} />
             </Card>
           )}
 

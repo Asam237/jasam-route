@@ -9,7 +9,6 @@ const Vigilance = lazy(() => import("./routes/Vigilance"));
 const SosStatus = lazy(() => import("./routes/SosStatus"));
 const HistoryPage = lazy(() => import("./routes/History"));
 const Login = lazy(() => import("./routes/Login"));
-const FinishLogin = lazy(() => import("./routes/FinishLogin"));
 const Profile = lazy(() => import("./routes/Profile"));
 const InstallGuide = lazy(() => import("./routes/InstallGuide"));
 const LawyerDashboard = lazy(() => import("./routes/lawyer/Dashboard"));
@@ -44,7 +43,6 @@ export function App() {
           <Route path="sos/:id" element={<SosStatus />} />
           <Route path="historique" element={<HistoryPage />} />
           <Route path="connexion" element={<Login />} />
-          <Route path="connexion/fin" element={<FinishLogin />} />
           <Route path="profil" element={<Profile />} />
           <Route path="installer" element={<InstallGuide />} />
           <Route

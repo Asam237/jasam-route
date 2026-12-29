@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { BoardSos, LawyerProfile, SosAlert } from "@/lib/types";
-import { asDate, authorityLabel, coords, driverName, publicEntry, takerIdentity, trackNew } from "./view";
+import { asDate, authorityLabel, canTake, coords, driverName, publicEntry, trackNew } from "./view";
 
 const sos = (patch: Partial<SosAlert>) => ({ id: "s1", driverId: "d1", ville: "Douala", ...patch }) as SosAlert;
 
@@ -32,15 +32,16 @@ describe("identité à la prise", () => {
   const fiche = { nom: "Me Test", telephone: "+237600000000", verifie: true } as LawyerProfile;
 
   it("attend la fiche et n'utilise jamais l'e-mail pour un avocat", () => {
-    expect(takerIdentity(undefined, "lawyer", user)).toBeNull();
-    expect(takerIdentity(null, "lawyer", user)).toBeNull();
-    expect(takerIdentity({ ...fiche, verifie: false }, "lawyer", user)).toBeNull();
-    expect(takerIdentity(fiche, "lawyer", user)).toEqual({ uid: "u1", nom: "Me Test", telephone: "+237600000000" });
+    expect(canTake(undefined, "lawyer", user)).toBe(false);
+    expect(canTake(null, "lawyer", user)).toBe(false);
+    expect(canTake({ ...fiche, verifie: false }, "lawyer", user)).toBe(false);
+    expect(canTake(fiche, "lawyer", null)).toBe(false);
+    expect(canTake(fiche, "lawyer", user)).toBe(true);
   });
 
-  it("admin sans fiche : adresse e-mail, comme avant", () => {
-    expect(takerIdentity(undefined, "admin", user)).toBeNull();
-    expect(takerIdentity(null, "admin", user)).toEqual({ uid: "u1", nom: "me@example.test", telephone: "" });
+  it("admin sans fiche : possible une fois l'absence de fiche connue", () => {
+    expect(canTake(undefined, "admin", user)).toBe(false);
+    expect(canTake(null, "admin", user)).toBe(true);
   });
 });
 
