@@ -1,12 +1,12 @@
 /**
- * État réel du SOS (architecture §5.3, portée §4.4). Fonction pure : ni Firebase, ni file, ni horloge implicite.
+ * État réel du SOS (architecture §5.3, portée §4.4). Fonction pure : ni serveur, ni file, ni horloge implicite.
  * Les types d'entrée sont volontairement minimaux et structurels.
  */
 
 /** Délai sans réponse de l'alerte avant d'afficher « Alerte non confirmée ». */
 export const ALERT_CONFIRM_MS = 60_000;
 
-/** D3 : même délai que `functions/src/limits.ts`. Ne sert qu'à griser le bouton, le serveur décide. */
+/** D3 : même délai que `worker/src/limits.ts`. Ne sert qu'à griser le bouton, le serveur décide. */
 export const DRIVER_RELEASE_COOLDOWN_MS = 10 * 60 * 1000;
 
 /**
@@ -45,8 +45,6 @@ export interface SosLocal {
 export interface SosRemote {
   status: "open" | "taken" | "closed";
   ville?: string;
-  /** `metadata.hasPendingWrites` de l'écoute. */
-  hasPendingWrites?: boolean;
   createdAt?: Stamp | null;
   notifiedAt?: Stamp | null;
   notifiedCount?: number;
@@ -122,7 +120,7 @@ function alertedTitle(count: number, ville: string | undefined, scope: SosRemote
 }
 
 function positionLabel(local: SosLocal | null, remote: SosRemote | null): string | null {
-  if (local?.positionSynced || (remote?.position && !remote.hasPendingWrites)) return "Position jointe";
+  if (local?.positionSynced || remote?.position) return "Position jointe";
   if (local?.positionStatus === "denied" || local?.positionStatus === "unavailable") {
     return "Position non jointe : GPS refusé ou indisponible";
   }
@@ -188,7 +186,7 @@ export function deriveSosState({ local: rawLocal, remote: rawRemote, online, now
     }
   }
 
-  const confirmed = !!local?.synced || (!!remote?.createdAt && !remote.hasPendingWrites);
+  const confirmed = !!local?.synced || !!remote?.createdAt;
   if (confirmed) {
     // Dossier remis à disposition : l'attente de l'alerte repart de la remise, jamais de la création.
     const released = !!remote?.excludedLawyerIds?.length;

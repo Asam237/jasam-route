@@ -8,7 +8,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { recoverControlOnBoot, resumeUploadsOnBoot } from "./sos/vigilance";
 import "./index.css";
 
-// Un contrôle interrompu est recherché tout de suite, sans attendre Firebase.
+// Un contrôle interrompu est recherché tout de suite, sans attendre le serveur.
 void recoverControlOnBoot();
 
 createRoot(document.getElementById("root")!).render(

@@ -3,13 +3,11 @@ import { verifyChain } from "@/audio/hash";
 import { freshPhone, reloadApp } from "@/test/app";
 import { fakeLocks, stubBrowser } from "@/test/browser";
 import { advance, gate, settle, START, until, useFakeClock } from "@/test/clock";
-import { resetBackend, type Backend } from "@/test/firebase";
+import { resetBackend, type Backend } from "@/test/server";
 
-vi.mock("firebase/firestore", async () => (await import("@/test/firebase")).firestoreModule);
-vi.mock("firebase/storage", async () => (await import("@/test/firebase")).storageModule);
-vi.mock("@/lib/firebase", async () => (await import("@/test/firebase")).firebaseLibModule);
-vi.mock("@/lib/session", async () => (await import("@/test/firebase")).sessionModule);
-vi.mock("@/lib/config", () => ({ firebaseConfigured: true }));
+vi.mock("@/lib/api", async () => (await import("@/test/server")).apiModule);
+vi.mock("@/lib/session", async () => (await import("@/test/server")).sessionModule);
+vi.mock("@/lib/config", () => ({ serverConfigured: true }));
 // useVigilance() lit l'état courant sans rendu React.
 vi.mock("react", () => ({ useSyncExternalStore: <T>(_subscribe: unknown, get: () => T) => get() }));
 
@@ -51,7 +49,7 @@ const sent = (sosId: string, chunks: number) =>
   until(() => server.chunks(sosId).length === chunks, `${chunks} segments envoyés`, 2000);
 
 const serverAudio = (sosId: string) =>
-  Promise.all(server.chunks(sosId).map((c) => server.files.get(c.storagePath)!.blob.text()));
+  Promise.all(server.chunks(sosId).map((c) => c.blob.text()));
 
 describe("contrôle sans SOS", () => {
   it("démarre sans profil", async () => {
@@ -508,15 +506,6 @@ describe("contrôle interrompu", () => {
     broken.mockRestore();
   });
 
-  it("règles pas encore à jour : le segment part sans la mention", async () => {
-    server.refusedKeys = ["interruptedAfter"];
-    await interrupted();
-    await reopen();
-    const sosId = await vigilance.triggerSos(null);
-    await expectAudio(sosId, AUDIO);
-    expect(marks(sosId)).toEqual([null, null, null]);
-  });
-
   describe("rechargement après un SOS", () => {
     /** Vérifie que tout part seul, sans micro, puis que « Terminer » clôt sans doublon. */
     async function expectResumedAlone(sosId: string, audio: string[]) {
@@ -711,6 +700,30 @@ describe("contrôle interrompu", () => {
       const sosId = await vigilance.triggerSos(null);
       await expectAudio(sosId, ["segment-1", "segment-2"]);
       expect(state().protection).toBe("off");
+    });
+
+    it.each(["tuée pendant le contrôle", "tuée après « Terminer »"])("I1 : file impossible à écrire, hors ligne, application %s : aucun audio perdu", async (when) => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const put = IDBObjectStore.prototype.put;
+      const broken = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (this: IDBObjectStore, ...args) {
+        if (this.transaction.db.name === "jasam-queue-chunks") throw new DOMException("plein", "QuotaExceededError");
+        return put.apply(this, args);
+      });
+      browser.goOffline();
+      await vigilance.startVigilance();
+      await record(2);
+      const sosId = await vigilance.triggerSos(null);
+      await settle();
+      if (when.includes("Terminer")) await vigilance.endVigilance();
+      await advance(20_000);
+      expect(server.log).toEqual([]);
+      await reload(); // tuée hors ligne : ce qui n'était qu'en mémoire est perdu
+      broken.mockRestore();
+      browser.navigator.onLine = true; // sans événement : l'ancienne page ne doit rien envoyer
+      await vigilance.recoverControlOnBoot();
+      await until(() => server.chunks(sosId).length >= 3, "audio récupéré", 3000);
+      expect((await serverAudio(sosId)).slice(0, 3)).toEqual(["segment-1", "segment-2", "segment-3"]);
+      expect(verifyChain(server.chunks(sosId))).toEqual([]);
     });
 
     it("IndexedDB absent : démarrage, SOS et fin fonctionnent", async () => {

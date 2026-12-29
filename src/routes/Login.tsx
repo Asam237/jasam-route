@@ -1,30 +1,27 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
-import { Mail, MailCheck, ServerOff } from "lucide-react";
+import { ExternalLink, Send, ServerOff } from "lucide-react";
 import { useAuth } from "@/lib/auth";
+import { telegramBot } from "@/lib/config";
 import { Alert, Button, Card, EmptyState, Input } from "@/components/ui";
+import { useToast } from "@/components/toast";
 import { humanError, reportError } from "@/lib/errors";
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+/** Longueur du code donné par le bot, hors tiret. */
+const CODE_LENGTH = 8;
+
+/** Page interne seulement : un lien piégé ne doit pas envoyer vers un autre site. */
+export const safeNext = (next: string | null): string => (next && /^\/(?![/\\])[^\\\s]*$/.test(next) ? next : "/profil");
 
 export default function Login() {
   const { configured, hasAccount, session } = useAuth();
-  const [waiting, setWaiting] = useState(false);
+  const toast = useToast();
   const [params] = useSearchParams();
-  const next = params.get("next") || "/profil";
-  const [email, setEmail] = useState("");
+  const next = safeNext(params.get("next"));
+  const [waiting, setWaiting] = useState(false);
+  const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [sentTo, setSentTo] = useState<string | null>(null);
-  const [cooldown, setCooldown] = useState(0);
-
-  useEffect(() => {
-    try {
-      sessionStorage.setItem("jasam.next", next);
-    } catch {
-      /* ignore */
-    }
-  }, [next]);
 
   // Un changement de compte pendant un envoi laisserait l'audio bloqué sur le téléphone.
   useEffect(() => {
@@ -39,27 +36,19 @@ export default function Login() {
     };
   }, [configured, session]);
 
-  useEffect(() => {
-    if (cooldown <= 0) return;
-    const t = setTimeout(() => setCooldown((c) => c - 1), 1000);
-    return () => clearTimeout(t);
-  }, [cooldown]);
-
   if (!configured) return <EmptyState icon={<ServerOff className="h-6 w-6" />} title="Serveur non configuré" />;
   if (hasAccount) return <Navigate to={next} replace />;
 
-  const send = async (e?: FormEvent) => {
-    e?.preventDefault();
-    const value = email.trim().toLowerCase();
-    if (!EMAIL_RE.test(value)) return setError("Entrez une adresse e-mail valide.");
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (code.replace(/[^a-z0-9]/gi, "").length !== CODE_LENGTH) return setError(`Entrez les ${CODE_LENGTH} caractères du code.`);
     setError(null);
     setLoading(true);
     try {
-      const s = await session();
-      await s.sendLoginLink(value);
-      setSentTo(value);
-      setCooldown(60);
+      await (await session()).completeLogin(code);
+      toast.success("Vous êtes connecté.");
     } catch (err) {
+      reportError(err, "login");
       setError(humanError(err));
     } finally {
       setLoading(false);
@@ -68,62 +57,64 @@ export default function Login() {
 
   return (
     <div className="mx-auto max-w-md pt-4 sm:pt-10">
-      {sentTo ? (
-        <Card className="animate-scale-in p-6 text-center sm:p-8">
-          <div className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-brand-50 text-brand-600">
-            <MailCheck className="h-7 w-7" />
-          </div>
-          <h1 className="text-2xl font-extrabold text-ink-900">Vérifiez vos e-mails</h1>
-          <p className="mt-2 text-ink-600">
-            Un lien de connexion a été envoyé à <strong className="text-ink-900">{sentTo}</strong>. Ouvrez-le sur ce téléphone.
-          </p>
-          <p className="mt-2 text-sm text-ink-500">Pensez à regarder dans les spams.</p>
-          <div className="mt-6 space-y-2">
-            <Button variant="outline" block disabled={cooldown > 0} loading={loading} onClick={() => void send()}>
-              {cooldown > 0 ? `Renvoyer (${cooldown}s)` : "Renvoyer le lien"}
-            </Button>
-            <Button variant="ghost" block onClick={() => setSentTo(null)}>
-              Changer d'adresse
-            </Button>
-          </div>
-        </Card>
-      ) : (
-        <Card className="animate-fade-up p-6 sm:p-8">
-          <div className="mb-5 grid h-12 w-12 place-items-center rounded-2xl bg-ink-900 text-white">
-            <Mail className="h-6 w-6" />
-          </div>
-          <h1 className="text-2xl font-extrabold tracking-tight text-ink-900">Connexion</h1>
-          <p className="mt-1 text-ink-500">Sans mot de passe : on vous envoie un lien par e-mail.</p>
-          {waiting && (
-            <Alert tone="warning" className="mt-4">
-              Des envois de votre SOS sont encore en attente sur ce téléphone. Si cette adresse a déjà un compte, vous changerez de compte et
-              ils pourraient ne plus partir. Attendez la fin de l'envoi.
-            </Alert>
-          )}
-          <form onSubmit={send} className="mt-6 space-y-4" noValidate>
-            <Input
-              label="Adresse e-mail"
-              type="email"
-              inputMode="email"
-              autoComplete="email"
-              placeholder="vous@exemple.com"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              error={error}
-              autoFocus
-            />
-            <Button type="submit" size="lg" block loading={loading}>
-              Recevoir le lien
-            </Button>
-          </form>
-          <p className="mt-5 text-center text-sm text-ink-500">
-            Le compte n'est pas obligatoire pour vérifier une infraction.{" "}
-            <Link to="/" className="font-semibold text-ink-900 underline underline-offset-2">
-              Retour
-            </Link>
-          </p>
-        </Card>
-      )}
+      <Card className="animate-fade-up p-6 sm:p-8">
+        <div className="mb-5 grid h-12 w-12 place-items-center rounded-2xl bg-ink-900 text-white">
+          <Send className="h-6 w-6" aria-hidden />
+        </div>
+        <h1 className="text-2xl font-extrabold tracking-tight text-ink-900">Connexion</h1>
+        <p className="mt-1 text-ink-500">Sans mot de passe : notre bot Telegram vous donne un code.</p>
+        {waiting && (
+          <Alert tone="warning" className="mt-4">
+            Des envois de votre SOS sont encore en attente sur ce téléphone. Si ce Telegram a déjà un compte, vous changerez de compte et ils
+            pourraient ne plus partir. Attendez la fin de l'envoi.
+          </Alert>
+        )}
+        <ol className="mt-6 space-y-5">
+          <li>
+            <p className="mb-2 font-semibold text-ink-900">1. Demandez votre code</p>
+            {telegramBot ? (
+              <>
+                <a
+                  href={`https://t.me/${telegramBot}?start=connexion`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-brand-700 px-4 font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-700 focus-visible:ring-offset-2"
+                >
+                  <ExternalLink className="h-4 w-4" aria-hidden />
+                  Ouvrir Telegram
+                </a>
+                <p className="mt-2 text-sm text-ink-500">Appuyez sur « Démarrer », ou écrivez n'importe quel message au bot.</p>
+              </>
+            ) : (
+              <Alert tone="warning">Le bot Telegram n'est pas encore configuré.</Alert>
+            )}
+          </li>
+          <li>
+            <form onSubmit={submit} className="space-y-4" noValidate>
+              <Input
+                label="2. Recopiez le code"
+                autoComplete="one-time-code"
+                autoCapitalize="characters"
+                spellCheck={false}
+                placeholder="ABCD-2345"
+                maxLength={20}
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                error={error}
+              />
+              <Button type="submit" size="lg" block loading={loading}>
+                Se connecter
+              </Button>
+            </form>
+          </li>
+        </ol>
+        <p className="mt-5 text-center text-sm text-ink-500">
+          Le compte n'est pas obligatoire pour vérifier une infraction ni pour envoyer un SOS.{" "}
+          <Link to="/" className="font-semibold text-ink-900 underline underline-offset-2">
+            Retour
+          </Link>
+        </p>
+      </Card>
     </div>
   );
 }

@@ -38,7 +38,7 @@ export function SosRelease({ sosId, lawyerNom, lastReleaseAt, online }: SosRelea
     } catch (err) {
       reportError(err, "release sos");
       const e = err as { code?: string; details?: { retryAt?: unknown } };
-      if (e.code === "functions/resource-exhausted" && typeof e.details?.retryAt === "number") setServerRetryAt(e.details.retryAt);
+      if (e.code === "resource-exhausted" && typeof e.details?.retryAt === "number") setServerRetryAt(e.details.retryAt);
       setError(humanError(err));
     } finally {
       setBusy(false);

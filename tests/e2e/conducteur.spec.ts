@@ -1,7 +1,4 @@
-import { test, expect } from "@playwright/test";
-import { allSos, chunksOf, holdSos, idbCount, oneSos, resetData, startControl, verifyChain, db } from "./helpers";
-
-test.beforeEach(resetData);
+import { allSos, chunksOf, expect, holdSos, idbCount, oneSos, primeServiceWorker, sosRow, startControl, test, verifyChain } from "./helpers";
 
 test("US-01 : un appui depuis l'accueil, sans compte, consigne visible", async ({ page }) => {
   await startControl(page);
@@ -19,7 +16,6 @@ test("US-01.2 : /vigilance, bouton visible sans défilement en 360x640, un appui
 });
 
 test("US-01.6 : démarrage hors ligne après une première visite", async ({ page, context }) => {
-  const { primeServiceWorker } = await import("./helpers");
   await primeServiceWorker(page);
   await context.setOffline(true);
   await page.reload();
@@ -71,8 +67,8 @@ test("US-07.1 : SOS visible sur l'écran de contrôle et sur la fiche, sans déf
   await startControl(page);
   const sos = page.getByRole("button", { name: /SOS : maintenir/ });
   await expect(sos).toBeInViewport({ ratio: 1 });
-  await page.getByRole("searchbox").or(page.getByRole("combobox")).or(page.getByPlaceholder(/./)).first().fill("extincteur");
-  await page.getByText(/extincteur/i).nth(0).click();
+  await page.getByRole("searchbox").fill("extincteur");
+  await page.getByRole("list", { name: "Résultats" }).getByRole("button").first().click();
   await expect(page.getByRole("button", { name: "Retour" })).toBeVisible();
   await expect(sos).toBeInViewport({ ratio: 1 });
 });
@@ -94,7 +90,7 @@ test("US-02 : SOS anonyme en ligne, GPS refusé, envoi, chaîne, aucun avocat", 
   await page.waitForTimeout(3000);
   await holdSos(page);
   const sos = await oneSos();
-  expect(sos).toMatchObject({ ville: "", status: "open", driverTelephone: "", position: null });
+  expect(sos).toMatchObject({ ville: "", status: "open", driver_telephone: "", lat: null });
   await expect.poll(async () => (await chunksOf(sos.id)).length).toBeGreaterThan(0);
   await page.getByRole("link", { name: "Suivre le SOS" }).click();
   await expect(page.getByText("Aucun avocat n'a été alerté").first()).toBeVisible({ timeout: 45_000 });
@@ -111,7 +107,7 @@ test("GPS accordé : position jointe au dossier", async ({ page, context }) => {
   await startControl(page);
   await holdSos(page);
   const sos = await oneSos();
-  await expect.poll(async () => (await db().doc(`sos_alerts/${sos.id}`).get()).get("position")?.latitude).toBeCloseTo(4.05, 3);
+  await expect.poll(async () => (await sosRow(sos.id)).lat).toBeCloseTo(4.05, 3);
 });
 
 test("US-02.9 : micro coupé pendant le contrôle, message visible et pas d'indication REC", async ({ page }) => {

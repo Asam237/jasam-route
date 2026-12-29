@@ -1,9 +1,7 @@
-import { test, expect, type Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
 import {
-  allSos, chunksOf, db, holdSos, idbCount, oneSos, primeServiceWorker, resetData, startControl, verifyChain,
+  allSos, chunksOf, expect, holdSos, idbCount, oneSos, primeServiceWorker, sosRow, startControl, test, verifyChain,
 } from "./helpers";
-
-test.beforeEach(resetData);
 
 const interrupted = (page: Page) => page.getByRole("heading", { name: "Enregistrement interrompu" });
 
@@ -28,6 +26,7 @@ test("US-02.3 : SOS hors ligne puis retour du réseau, sans doublon", async ({ p
 });
 
 test("US-02.4 : réseau perdu pendant l'envoi en direct puis reprise, chaîne continue", async ({ page, context }) => {
+  await primeServiceWorker(page);
   await startControl(page);
   await page.waitForTimeout(2000);
   await holdSos(page);
@@ -74,7 +73,7 @@ for (const wait of [800, 7000, 33_000]) {
     }
     await expect(interrupted(page)).toBeVisible();
     await expect(page.getByText(/Audio récupéré : /)).toBeVisible();
-    await expect(page.getByText("REC")).toHaveCount(0);
+    await expect(page.getByText("REC", { exact: true })).toHaveCount(0);
     expect(await allSos()).toHaveLength(0);
     await page.getByRole("button", { name: "Reprendre" }).click();
     await expect(page.getByText("REC")).toBeVisible();
@@ -83,7 +82,7 @@ for (const wait of [800, 7000, 33_000]) {
     const sos = await oneSos();
     await expect.poll(async () => (await chunksOf(sos.id)).length).toBeGreaterThanOrEqual(2);
     const chunks = await verifyChain(sos.id);
-    expect(chunks.filter((c) => c.interruptedAfter === "reload")).toHaveLength(1);
+    expect(chunks.filter((c) => c.interrupted_after === "reload")).toHaveLength(1);
   });
 }
 
@@ -186,9 +185,8 @@ test("Deux onglets avec un SOS en file hors ligne : un seul SOS, segments sans d
   await second.waitForTimeout(2000);
   await context.setOffline(false);
   const sos = await oneSos();
-  await page.waitForTimeout(40_000);
+  await expect.poll(async () => (await chunksOf(sos.id)).length, { timeout: 75_000 }).toBeGreaterThan(1);
   const chunks = await verifyChain(sos.id);
-  expect(chunks.length).toBeGreaterThan(1);
   expect(new Set(chunks.map((c) => c.sha256)).size).toBe(chunks.length);
 });
 
@@ -207,7 +205,7 @@ test("US-05 / US-03 : numéro ajouté hors ligne après un SOS anonyme, puis cor
   await expect(page.getByText(/Il sera joint au retour du réseau|Il part avec le SOS/)).toBeVisible();
   await context.setOffline(false);
   const sos = await oneSos();
-  const phone = async () => (await db().doc(`sos_alerts/${sos.id}`).get()).get("driverTelephone");
+  const phone = async () => (await sosRow(sos.id)).driver_telephone;
   await expect.poll(phone, { timeout: 45_000 }).toBe("+237699112233");
   await page.getByRole("button", { name: "Corriger mon numéro" }).click();
   await page.getByLabel("Téléphone").fill("677445566");
@@ -229,5 +227,29 @@ test("US-03 : numéro et ville saisis hors ligne sans compte, utilisés par le S
   await holdSos(page);
   await context.setOffline(false);
   const sos = await oneSos();
-  expect(sos).toMatchObject({ driverTelephone: "+237699000111", ville: "Douala" });
+  // Le numéro saisi avant le SOS part tel quel ; l'affichage et l'appel ajoutent l'indicatif.
+  expect(sos.driver_telephone).toMatch(/^(\+237)?699000111$/);
+  expect(sos.ville).toBe("Douala");
+});
+
+test("Première visite, réseau perdu dès le début du contrôle : le SOS part au retour du réseau", async ({ page, context }) => {
+  await startControl(page);
+  await context.setOffline(true);
+  await page.waitForTimeout(1000);
+  await holdSos(page);
+  await page.waitForTimeout(3000);
+  expect(await allSos()).toHaveLength(0);
+  await context.setOffline(false);
+  const sos = await oneSos();
+  await expect.poll(async () => (await chunksOf(sos.id)).length, { timeout: 60_000 }).toBeGreaterThan(0);
+  await verifyChain(sos.id);
+});
+
+test("Première visite, réseau perdu après le SOS : le suivi reste accessible", async ({ page, context }) => {
+  await startControl(page);
+  await holdSos(page);
+  await oneSos();
+  await context.setOffline(true);
+  await page.getByRole("link", { name: "Suivre le SOS" }).click();
+  await expect(page.getByRole("heading", { name: "Suivi du SOS" })).toBeVisible({ timeout: 10_000 });
 });

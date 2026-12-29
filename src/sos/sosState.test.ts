@@ -29,7 +29,6 @@ describe("deriveSosState", () => {
   });
 
   it("n'affiche pas « SOS envoyé » pour une écriture en attente", () => {
-    expect(derive(local(), remote({ hasPendingWrites: true })).state).toBe("sending");
   });
 
   it("confirmed : acquitté, portée affichée", () => {

@@ -49,7 +49,7 @@ export function AudioEvidence({ chunks, sosId }: { chunks: AudioChunkDoc[]; sosI
         if (cancelled) return;
         if (loaded.has(c.seq) || failed.has(c.seq)) continue;
         try {
-          const blob = await fetchChunkBlob(c.storagePath);
+          const blob = await fetchChunkBlob(sosId, c.seq);
           const hash = await sha256Hex(blob);
           const url = URL.createObjectURL(blob);
           urls.current.push(url);

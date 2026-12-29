@@ -1,5 +1,18 @@
 # Sécurité : JASAM-ROUTE
 
+> **Mise à jour du 2026-12-28 : Firebase est remplacé par Cloudflare (ADR-009 de `docs/architecture.md`).** Les décisions Q1 à Q8 et les risques restent valables ; les règles Firestore et Storage (§4) et le déploiement (§7) sont gardés pour l'historique.
+>
+> | Constat | État avec Cloudflare |
+> |---|---|
+> | C1 (données des SOS ouverts) | Corrigé : le tableau envoyé aux avocats ne contient ni nom, ni numéro, ni plaque, ni position |
+> | C2 (App Check) | Sans objet |
+> | H1 (avocat retiré) | Corrigé : rôle et fiche relus à chaque demande |
+> | H2, H3, M1, M2 | Corrigés côté serveur : notes séparées, nom et numéro pris dans la fiche, clôture définitive, champs réservés refusés |
+> | H6 (SOS en masse) | Équipe prévenue dès 20 par heure ; aucun blocage, par choix |
+> | M4, M6 | Sans objet : compte créé par le téléphone, un compte Telegram par avocat, code à usage unique de 10 minutes |
+>
+> Nouveaux points à surveiller : qui contrôle le compte Telegram d'un avocat ou d'un administrateur contrôle son accès (activer la validation en deux étapes) ; le jeton du compte est gardé dans le navigateur, donc lisible sur un téléphone saisi déverrouillé ; le jeton du bot ne doit jamais quitter Cloudflare.
+
 Statut : **validé par l'utilisateur le 2026-12-27** (recommandations Q1 à Q7 du §8 ; Q8 : juriste à désigner). Rédigé le 2026-12-25.
 
 Sources : code du dépôt, `docs/avancement.md`, `docs/architecture.md`, `docs/modele-donnees.md`, `docs/specs-fonctionnelles.md` (§5). Le développement avançait pendant l'analyse : les lignes citées ont été relevées le 2026-12-25 vers 19 h 40 et peuvent bouger. `firestore.rules`, `storage.rules`, `src/lib/session.ts`, `src/lib/firebase.ts`, `src/routes/lawyer/` et `src/routes/admin/` n'avaient pas changé depuis le commit initial.

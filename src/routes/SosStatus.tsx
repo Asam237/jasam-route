@@ -32,7 +32,7 @@ export default function SosStatus() {
     setUploaded(null);
     if (!onServer) return;
     // Seuls les segments acquittés par le serveur sont « dans le dossier ».
-    return watchChunks(id, (c) => setUploaded(c.filter((x) => !x.hasPendingWrites).length), () => undefined, { metadata: true });
+    return watchChunks(id, (c) => setUploaded(c.length), () => undefined);
   }, [id, onServer]);
 
   if (!configured) return <EmptyState icon={<CloudOff className="h-6 w-6" />} title="Serveur non configuré" />;
@@ -75,8 +75,7 @@ export default function SosStatus() {
   const isDriver = !sos || sos.driverId === user?.uid;
 
   // « Envoyé » repose sur l'acquittement du serveur, jamais sur la mise en file.
-  const acked = sos && !sos.hasPendingWrites ? sos : null;
-  const sent = !!local?.synced || !!acked?.createdAt;
+  const sent = !!local?.synced || !!sos?.createdAt;
   const notified = !!sos?.notifiedAt && (sos.notifiedCount ?? 0) > 0;
   const nobody = !!sos?.notifiedAt && sos.notifiedCount === 0;
   const unconfirmed = view.state === "unconfirmed-alert";
@@ -87,7 +86,7 @@ export default function SosStatus() {
   const steps: Step[] = [
     {
       label: "SOS envoyé",
-      detail: sent ? (acked?.createdAt ? `à ${formatTime(acked.createdAt.toDate())}` : undefined) : online ? "Envoi en cours…" : "En attente de réseau",
+      detail: sent ? (sos?.createdAt ? `à ${formatTime(sos.createdAt.toDate())}` : undefined) : online ? "Envoi en cours…" : "En attente de réseau",
       done: sent,
       current: !sent && !closed,
     },

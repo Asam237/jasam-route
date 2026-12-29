@@ -37,11 +37,12 @@ export default defineConfig({
       workbox: {
         globPatterns: ["**/*.{js,css,html,svg,png,woff2}"],
         navigateFallback: "/index.html",
+        navigateFallbackDenylist: [/^\/api\//],
         runtimeCaching: [
           {
             // Base d'infractions publiée par l'admin : réseau d'abord, cache en secours.
-            urlPattern: ({ url }) =>
-              url.hostname === "firebasestorage.googleapis.com" && url.pathname.includes("public%2Finfractions.json"),
+            urlPattern: ({ url, sameOrigin }) =>
+              sameOrigin && url.pathname === "/api/infractions.json",
             handler: "NetworkFirst",
             options: {
               cacheName: "infractions",
@@ -61,15 +62,15 @@ export default defineConfig({
       },
     }),
   ],
+  server: { proxy: { "/api": { target: "http://127.0.0.1:8787", ws: true } } },
   build: {
     target: "es2020",
-    // Firebase (~150 Ko gzip) et Leaflet ne sont importés que par des modules chargés à la demande :
-    // l'accueil et la recherche hors ligne restent légers.
+    // Leaflet n'est importé que par un module chargé à la demande : l'accueil et la recherche restent légers.
     chunkSizeWarningLimit: 700,
   },
   test: {
     environment: "node",
-    include: ["src/**/*.test.ts", "functions/src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "worker/src/**/*.test.ts"],
     setupFiles: ["src/test/setup.ts"],
   },
 });

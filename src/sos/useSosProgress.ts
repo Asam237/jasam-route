@@ -3,7 +3,7 @@ import { onQueueChange, queueStatus, type QueueStatus } from "@/audio/queue";
 import { useAuth } from "@/lib/auth";
 import { useNow, useOnline } from "@/lib/hooks";
 import { reportError } from "@/lib/errors";
-import type { WatchedSos } from "@/lib/db";
+import type { SosAlert } from "@/lib/types";
 import { deriveSosState, type SosLocal, type SosView } from "./sosState";
 
 /**
@@ -22,7 +22,7 @@ export interface SosProgress {
   /** `undefined` : lecture en cours ; `null` : inconnu de la file. */
   local: SosLocal | null | undefined;
   /** `undefined` : réponse attendue ; `null` : pas de document lisible sur le serveur. */
-  remote: WatchedSos | null | undefined;
+  remote: SosAlert | null | undefined;
   error: unknown;
 }
 
@@ -32,7 +32,7 @@ export function useSosProgress(sosId: string | null): SosProgress {
   const online = useOnline();
   const now = useNow(5000);
   const [localState, setLocal] = useState<{ id: string; value: SosLocal | null }>();
-  const [remoteState, setRemote] = useState<{ id: string; value: WatchedSos | null; releasedAt?: number }>();
+  const [remoteState, setRemote] = useState<{ id: string; value: SosAlert | null; releasedAt?: number }>();
   const [errorState, setError] = useState<{ id: string; value: unknown }>();
 
   const local = localState && localState.id === sosId ? localState.value : undefined;
@@ -61,7 +61,7 @@ export function useSosProgress(sosId: string | null): SosProgress {
     };
   }, [sosId]);
 
-  // X8 : tant que le SOS n'est pas sur le serveur, les règles refusent la lecture et l'écoute s'arrête.
+  // X8 : tant que le SOS n'est pas sur le serveur, il refuse la lecture et l'écoute s'arrête.
   // Elle est donc relancée quand la file le déclare envoyé, ou ne le connaît plus.
   const waiting = local === undefined ? undefined : !!local && !local.synced;
   const uid = user?.uid;
@@ -75,7 +75,7 @@ export function useSosProgress(sosId: string | null): SosProgress {
         setRemote((s) => (s?.id === sosId ? s : { id: sosId, value: null }));
       } else setError({ id: sosId, value: e });
     };
-    // Chargé à la demande : l'écran de démarrage du contrôle n'embarque pas Firestore.
+    // Chargé à la demande : l'écran de démarrage du contrôle n'embarque pas la couche de données.
     import("@/lib/db")
       .then((db) => {
         if (cancelled) return;
@@ -84,7 +84,7 @@ export function useSosProgress(sosId: string | null): SosProgress {
           (value) => {
             setError(undefined);
             // Remis à disposition et pas encore réalerté : on retient quand ce téléphone l'a vu.
-            const waitingAlert = value?.status === "open" && !!value.excludedLawyerIds?.length && !value.notifiedAt;
+            const waitingAlert = value.status === "open" && !!value.excludedLawyerIds?.length && !value.notifiedAt;
             setRemote((s) => ({
               id: sosId,
               value,
@@ -92,7 +92,6 @@ export function useSosProgress(sosId: string | null): SosProgress {
             }));
           },
           fail,
-          { metadata: true },
         );
       })
       .catch((e) => !cancelled && fail(e));

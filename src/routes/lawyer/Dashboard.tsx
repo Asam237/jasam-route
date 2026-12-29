@@ -4,7 +4,7 @@ import { ChevronRight, Inbox, MapPin, Send, FolderOpen } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { BOARD_PAGE, updateLawyer, watchAssignedSos, watchOpenSos } from "@/lib/db";
 import { CITIES, type BoardSos, type SosAlert } from "@/lib/types";
-import { Alert, Badge, Button, Card, EmptyState, PageHeader, Select, Skeleton, Toggle, cx } from "@/components/ui";
+import { Alert, Badge, Button, Card, EmptyState, PageHeader, Select, Skeleton, Toggle } from "@/components/ui";
 import { useToast } from "@/components/toast";
 import { humanError } from "@/lib/errors";
 import { useNow, useOnline } from "@/lib/hooks";
@@ -90,6 +90,7 @@ export default function LawyerDashboard() {
           setFresh(new Set(added));
         }
         setBoard({ ville, size, list, hasMore });
+        setBoardError(null);
       },
       setBoardError,
     );
@@ -97,7 +98,7 @@ export default function LawyerDashboard() {
 
   useEffect(() => {
     if (!user) return;
-    return watchAssignedSos(user.uid, setMine, setMineError);
+    return watchAssignedSos(user.uid, (s) => (setMine(s), setMineError(null)), setMineError);
   }, [user]);
 
   const current = board && board.ville === ville ? board : null;
@@ -119,9 +120,8 @@ export default function LawyerDashboard() {
   };
 
   const toggleAvailable = async (v: boolean) => {
-    if (!user) return;
     try {
-      await updateLawyer(user.uid, { disponible: v });
+      await updateLawyer({ disponible: v });
       toast.success(v ? "Vous recevez les SOS." : "Vous ne recevez plus les SOS.");
     } catch (err) {
       toast.error(humanError(err));
@@ -150,19 +150,10 @@ export default function LawyerDashboard() {
             label={lawyer.disponible ? "Disponible" : "Indisponible"}
             description="Les avocats disponibles reçoivent par Telegram les SOS de leur ville et les alertes nationales."
           />
-          <div className={cx("flex items-center gap-2 rounded-xl p-3 text-sm", lawyer.telegramChatId ? "bg-brand-50 text-brand-800" : "bg-amber-50 text-amber-900")}>
+          <p className="flex items-center gap-2 rounded-xl bg-brand-50 p-3 text-sm text-brand-800">
             <Send className="h-4 w-4 shrink-0" aria-hidden />
-            {lawyer.telegramChatId ? (
-              "Telegram relié"
-            ) : (
-              <span>
-                Telegram non relié.{" "}
-                <Link to="/profil" className="inline-flex min-h-11 items-center font-semibold underline underline-offset-2">
-                  Le relier
-                </Link>
-              </span>
-            )}
-          </div>
+            Alertes envoyées sur votre compte Telegram
+          </p>
         </Card>
       ) : role === "admin" ? (
         <Card className="max-w-xs p-4">

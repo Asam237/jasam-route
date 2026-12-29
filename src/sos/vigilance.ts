@@ -20,6 +20,7 @@ import { LoopRecorder, type RecordedSegment, type RecorderState } from "@/audio/
 import {
   createPendingSos,
   enqueueSegments,
+  forgetUnsaved,
   getPendingSos,
   listPendingChunks,
   listPendingSos,
@@ -30,7 +31,7 @@ import {
   type PendingSos,
 } from "@/audio/queue";
 import { addControl, patchControl, randomId } from "@/lib/history";
-import { firebaseConfigured } from "@/lib/config";
+import { serverConfigured } from "@/lib/config";
 import { reportError } from "@/lib/errors";
 import { readDriverInfo, resolveDriverInfo, villeForSos } from "@/lib/driverInfo";
 import type { AuthorityKey } from "@/legal/authorities";
@@ -113,6 +114,7 @@ interface Orphan {
 
 /** Durée au-delà de laquelle le stockage ne fait plus attendre une action de l'utilisateur. */
 const STORAGE_TIMEOUT_MS = 5_000;
+const ERASE_RETRY_MS = 5_000;
 /** Attente maximale de la récupération avant de relancer les envois à l'ouverture. */
 const BOOT_WAIT_MS = 2_000;
 /** Sans Web Locks, un contrôle écrit depuis moins longtemps est supposé actif ailleurs. */
@@ -186,7 +188,7 @@ function setQueueSaved(saved: boolean) {
 const loadUploader = () => import("./uploader");
 
 function kickUploads() {
-  if (!firebaseConfigured) return;
+  if (!serverConfigured) return;
   loadUploader()
     .then((m) => {
       m.installQueueTriggers();
@@ -197,7 +199,7 @@ function kickUploads() {
 
 /** Connexion anonyme anticipée : le SOS partira plus vite. */
 function warmUpAuth() {
-  if (!firebaseConfigured || !navigator.onLine) return;
+  if (!serverConfigured || !navigator.onLine) return;
   import("@/lib/session")
     .then((s) => s.ensureUser())
     .then((user) => {
@@ -294,13 +296,30 @@ function bufferFor(controlId: string, info: { startedAt: number; authority: Auth
   };
 }
 
+/** Retire du tampon un segment en file, sauf si la file n'existe qu'en mémoire (I1). */
+async function releaseSegment(controlId: string, segment: RecordedSegment) {
+  let saved = await persistQueue();
+  await removeSegments(controlId, [segment.idx]);
+  if (!saved) {
+    // Stockage plein : la place libérée peut suffire à la file. Sinon le tampon reprend le segment.
+    saved = await persistQueue();
+    if (!saved) await writeSegment(controlId, toBuffered(segment, true));
+  }
+  setQueueSaved(saved);
+}
+
+/** N'efface le tampon qu'une fois la file sur le téléphone ou envoyée. Application tuée avant : il sera récupéré. */
+async function eraseWhenSafe(erase: () => Promise<unknown>) {
+  while (!(await persistQueue())) await new Promise((resolve) => setTimeout(resolve, ERASE_RETRY_MS));
+  await erase();
+}
+
 /** Met un segment en file, puis le retire du tampon. N'échoue jamais. */
 function queueSegment(controlId: string, sosId: string, segment: RecordedSegment): Promise<void> {
   return enqueueSegments(sosId, [segment]).then(
     () => {
       kickUploads();
-      // Non attendu. Libérer le tampon peut rendre assez de place à la file d'envoi.
-      void removeSegments(controlId, [segment.idx]).then(persistQueue).then(setQueueSaved);
+      void releaseSegment(controlId, segment).catch((e) => reportError(e, "queue segment")); // non attendu
     },
     (e) => reportError(e, "queue segment"),
   );
@@ -443,8 +462,8 @@ export async function triggerSos(profile: UserProfile | null): Promise<string> {
   if (s?.sos) return s.sos.done;
   if (o?.sos) return o.sos.done;
   if (o?.info.sosId) return o.info.sosId;
-  if (!firebaseConfigured) {
-    throw Object.assign(new Error("not configured"), { name: "FirebaseNotConfiguredError" });
+  if (!serverConfigured) {
+    throw Object.assign(new Error("not configured"), { name: "ServerNotConfiguredError" });
   }
   if (o) return sosFromRecovered(o, profile);
   if (!s) throw new Error("Aucun contrôle en cours");
@@ -646,7 +665,7 @@ async function finish(s: Session): Promise<EndResult> {
   if (sosId) {
     // Le tampon n'est effacé qu'une fois tout l'audio dans la file ; le bouton n'attend pas.
     void Promise.resolve(run?.queued)
-      .then(() => s.buffer.erase())
+      .then(() => eraseWhenSafe(() => s.buffer.erase()))
       .finally(closed);
     await markLiveEnded(sosId);
     kickUploads();
@@ -683,13 +702,23 @@ async function discard(o: Orphan): Promise<EndResult> {
     const left = await bounded(readControl(controlId), null);
     if (left) await queueAll(controlId, sosId, left.segments);
   }
-  const erased = await bounded(clearControl(controlId), false);
+  const release = () => {
+    closing.delete(controlId);
+    unlock();
+  };
+  let erased = true;
+  if (sosId && !(await bounded(persistQueue(), false))) {
+    closing.add(controlId); // pas reproposé pendant l'attente
+    void eraseWhenSafe(() => clearControl(controlId)).finally(release);
+  } else {
+    erased = await bounded(clearControl(controlId), false);
+    release();
+  }
   if (sosId) {
     await markLiveEnded(sosId);
     kickUploads();
   }
   updateControl(controlId, { endedAt: Date.now() });
-  unlock();
   leave();
   return { sosId, erased };
 }
@@ -712,7 +741,7 @@ async function scanOnce(): Promise<number | null> {
   const controls = await recoverControls({ sosControlIds: bySos.keys() });
   const byId = new Map<string, RecoverableControl>(controls.map((c) => [c.controlId, c]));
   const ids = new Set(byId.keys());
-  for (const [id, s] of bySos) if (!s.liveEnded) ids.add(id);
+  for (const [id, s] of bySos) if (!s.liveEnded || s.unsaved?.length) ids.add(id);
 
   let retry: number | null = null;
   const found: Orphan[] = [];
@@ -739,7 +768,10 @@ async function scanOnce(): Promise<number | null> {
         // Le SOS est déjà décidé : le reste de l'audio part sans attendre le conducteur.
         if (segments.length) await queueAll(id, sos.sosId, markInterrupted(segments));
         if (sos.liveEnded) {
-          await bounded(clearControl(id), false);
+          if (await bounded(persistQueue(), false)) {
+            await bounded(clearControl(id), false);
+            await forgetUnsaved(sos.sosId);
+          } else retry ??= LOCK_RETRY_MS; // toujours pas de place : la copie de secours reste
           kickUploads();
           continue;
         }
@@ -805,7 +837,7 @@ function scan(): Promise<number | null> {
   return run;
 }
 
-/** À appeler une fois, dès l'ouverture. N'a pas besoin de Firebase et n'échoue jamais. */
+/** À appeler une fois, dès l'ouverture. N'a pas besoin du serveur et n'échoue jamais. */
 export function recoverControlOnBoot(): Promise<void> {
   if (boot) return boot;
   boot = scan().then((retry) => {

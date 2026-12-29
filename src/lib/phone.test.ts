@@ -17,7 +17,7 @@ describe("numéros camerounais", () => {
     expect(isValidPhone("123")).toBe(false);
     expect(isValidPhone("")).toBe(true);
   });
-  it("n'accepte que ce que la règle Firestore accepte", () => {
+  it("n'accepte que ce que le serveur accepte", () => {
     for (const raw of ["+1234567", "+1234567890123456", "699+000000", "++23769900000", "699000000 / 677000000"]) {
       expect(toIntl(raw), raw).toBeNull();
     }
@@ -25,11 +25,10 @@ describe("numéros camerounais", () => {
       expect(toIntl(raw), raw).toMatch(RULE_PHONE);
     }
   });
-  it("RULE_PHONE est le motif écrit dans firestore.rules", async () => {
+  it("RULE_PHONE est le motif du serveur", async () => {
     const { readFileSync } = await import("node:fs");
-    const rules = readFileSync("firestore.rules", "utf8");
-    expect(rules).toContain("driverTelephone.matches('[+]?[0-9]{8,15}')");
-    expect(RULE_PHONE.source).toBe("^\\+?[0-9]{8,15}$");
+    const server = readFileSync("worker/src/sos.ts", "utf8");
+    expect(server).toContain(`PHONE = /${RULE_PHONE.source}/;`);
   });
   it("construit les liens d'appel", () => {
     expect(telHref("699000000")).toBe("tel:+237699000000");

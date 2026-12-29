@@ -260,6 +260,11 @@ export default function Vigilance() {
     };
   }, []);
 
+  // Première visite : la page de suivi est chargée tant que le réseau est là (A3).
+  useEffect(() => {
+    if (online) void import("./SosStatus").catch(() => undefined); // réessayé au prochain retour du réseau
+  }, [online]);
+
   const opened = openSlug ? base.bySlug.get(openSlug) : null;
 
   // La fiche remplace la recherche dans la zone défilante : focus et position sont rendus au retour.
@@ -504,7 +509,7 @@ export default function Vigilance() {
           online={online}
           processing={v.phase === "sending"}
           failed={!!failure}
-          failedDetail={(failure?.error as Error | undefined)?.name === "FirebaseNotConfiguredError" ? humanError(failure!.error) : null}
+          failedDetail={(failure?.error as Error | undefined)?.name === "ServerNotConfiguredError" ? humanError(failure!.error) : null}
           compact={!!keyboard}
           sos={sos}
           followTo={sosId ? `/sos/${sosId}` : undefined}

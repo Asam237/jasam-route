@@ -1,12 +1,12 @@
 import { createStore, del, entries, get, set } from "idb-keyval";
 import { sha256Hex } from "./hash";
-import { extensionFor, type Segment } from "./recorder";
+import type { Segment } from "./recorder";
 import type { AuthorityKey } from "@/legal/authorities";
 import type { PositionStatus } from "@/sos/sosState";
 
 /**
  * File d'envoi persistante (IndexedDB, avec repli en mémoire si le stockage manque ou échoue).
- * Un segment n'est supprimé du téléphone qu'APRÈS confirmation de l'envoi (fichier + document Firestore).
+ * Un segment n'est supprimé du téléphone qu'APRÈS confirmation de l'envoi par le serveur.
  */
 
 export interface PendingSos {
@@ -32,7 +32,14 @@ export interface PendingSos {
   confirmedAt?: number;
   /** Compte sous lequel le SOS a été envoyé (ou tenté) : seul lui peut envoyer la suite. */
   uid?: string;
+  /**
+   * Segments numérotés mais refusés par le stockage du téléphone : ils n'existaient qu'en mémoire. Après un
+   * arrêt brutal, la copie de secours les remet en file au même endroit de la chaîne (I1).
+   */
+  unsaved?: UnsavedChunk[];
 }
+
+export type UnsavedChunk = Pick<PendingChunk, "seq" | "sha256" | "prevSha256"> & { srcIdx: number };
 
 export interface PendingChunk {
   sosId: string;
@@ -43,7 +50,6 @@ export interface PendingChunk {
   recordedAt: number;
   durationMs: number;
   mimeType: string;
-  uploaded: boolean;
   /** Numéro du segment dans le contrôle : empêche de le mettre deux fois en file. */
   srcIdx?: number;
   /** L'enregistrement a été coupé juste après ce segment. Déclaratif, hors du hash. */
@@ -97,15 +103,18 @@ export function table<T>(dbName: string, storeName: string) {
         return cache.get(key);
       }
     },
-    async set(key: string, value: T) {
+    /** false : gardé en mémoire seulement. */
+    async set(key: string, value: T): Promise<boolean> {
       cache.set(key, value);
       try {
         if (!store) throw new Error("IndexedDB absent");
         await bounded(() => set(key, value, store));
         unsaved.delete(key);
+        return true;
       } catch (err) {
         if (store) warn(err);
         unsaved.set(key, value);
+        return false;
       }
     },
     async del(key: string) {
@@ -160,9 +169,6 @@ const isChunk = (v: unknown): v is PendingChunk =>
   typeof (v as PendingChunk | undefined)?.sosId === "string" && typeof (v as PendingChunk).seq === "number";
 
 const chunkKey = (sosId: string, seq: number) => `${sosId}:${String(seq).padStart(5, "0")}`;
-export const chunkDocId = (seq: number) => String(seq).padStart(5, "0");
-export const storagePathFor = (sosId: string, seq: number, mime: string) =>
-  `audio/${sosId}/${String(seq).padStart(5, "0")}.${extensionFor(mime)}`;
 
 // ---------- Notifications pour l'interface ----------
 const listeners = new Set<() => void>();
@@ -279,23 +285,31 @@ export function enqueueSegments(sosId: string, segments: QueueSegment[]) {
         const stored = await readSos(sosId);
         if (!stored) throw new Error("SOS inconnu dans la file locale");
         const sos = await realign(stored);
-        if (seg.idx !== undefined && sos.lastSrcIdx !== undefined && seg.idx <= sos.lastSrcIdx) return;
+        const lost = sos.unsaved?.find((u) => u.srcIdx === seg.idx && u.sha256 === sha256);
+        if (lost) {
+          if (isChunk(await chunkTable.get(chunkKey(sosId, lost.seq)))) return;
+        } else if (seg.idx !== undefined && sos.lastSrcIdx !== undefined && seg.idx <= sos.lastSrcIdx) return;
         const chunk: PendingChunk = {
           sosId,
-          seq: sos.nextSeq,
+          seq: lost?.seq ?? sos.nextSeq,
           blob: seg.blob,
           sha256,
-          prevSha256: sos.lastHash,
+          prevSha256: lost ? lost.prevSha256 : sos.lastHash,
           recordedAt: seg.startedAt,
           durationMs: seg.durationMs,
           mimeType: seg.mimeType,
-          uploaded: false,
           ...(seg.idx === undefined ? {} : { srcIdx: seg.idx }),
           ...(seg.interruptedAfter ? { interruptedAfter: seg.interruptedAfter } : {}),
         };
-        await chunkTable.set(chunkKey(sosId, chunk.seq), chunk);
+        const saved = await chunkTable.set(chunkKey(sosId, chunk.seq), chunk);
+        if (lost) return; // déjà compté dans la chaîne ; oublié une fois envoyé
         // L'état de la chaîne suit chaque segment, pas la série entière.
-        await sosTable.set(sosId, after(sos, chunk));
+        const next = after(sos, chunk);
+        if (!saved && chunk.srcIdx !== undefined) {
+          const { seq, prevSha256, srcIdx } = chunk;
+          next.unsaved = [...(sos.unsaved ?? []), { seq, sha256, prevSha256, srcIdx }];
+        }
+        await sosTable.set(sosId, next);
       });
       emit();
     }
@@ -399,18 +413,15 @@ export async function queueStatus(sosId: string): Promise<QueueStatus> {
 }
 
 // ---------- Suppression après confirmation ----------
-export function markChunkUploaded(c: PendingChunk) {
-  return recordLock(c.sosId, async () => {
-    const key = chunkKey(c.sosId, c.seq);
-    // Ne recrée pas un segment effacé entre-temps (purge du téléphone).
-    if (await chunkTable.get(key)) await chunkTable.set(key, { ...c, uploaded: true });
-  });
-}
 export async function removeChunk(c: PendingChunk) {
   await recordLock(c.sosId, async () => {
     // Segment écrit juste avant un arrêt brutal : son numéro ne doit pas resservir après sa suppression.
     const s = await readSos(c.sosId);
-    if (s && s.nextSeq <= c.seq) await sosTable.set(c.sosId, after(s, c));
+    const wasUnsaved = s?.unsaved?.some((u) => u.seq === c.seq);
+    if (s && (s.nextSeq <= c.seq || wasUnsaved)) {
+      const next = s.nextSeq <= c.seq ? after(s, c) : s;
+      await sosTable.set(c.sosId, wasUnsaved ? { ...next, unsaved: next.unsaved?.filter((u) => u.seq !== c.seq) } : next);
+    }
     await chunkTable.del(chunkKey(c.sosId, c.seq));
   });
   emit();
@@ -418,6 +429,10 @@ export async function removeChunk(c: PendingChunk) {
 export function patchSos(sosId: string, patch: Partial<PendingSos>) {
   return updateSos(sosId, (s) => ({ ...s, ...patch }));
 }
+/** La copie de secours a rendu tout ce qu'elle avait : ce qui manque encore est perdu et ne retient plus le SOS. */
+export const forgetUnsaved = (sosId: string) =>
+  updateSos(sosId, (s) => (s.unsaved?.length ? { ...s, unsaved: [] } : s));
+
 export async function removeSos(sosId: string) {
   awaitingPosition.delete(sosId);
   await recordLock(sosId, () => sosTable.del(sosId));
@@ -430,7 +445,7 @@ export async function removeSosIfDone(sosId: string) {
     const s = await readSos(sosId);
     if (!s || !s.synced || !s.liveEnded || !s.liveEndSynced) return false;
     if ((s.position && !s.positionSynced) || awaitingPosition.has(sosId) || isAppending(sosId)) return false;
-    if ((await listPendingChunks(sosId)).length > 0) return false;
+    if (s.unsaved?.length || (await listPendingChunks(sosId)).length > 0) return false;
     await sosTable.del(sosId);
     return true;
   });

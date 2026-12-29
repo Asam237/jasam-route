@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "jasam-route",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2026-07-01",
+  "workers_dev": true,
+  // Une adresse d'aperçu utiliserait la vraie base.
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  // Le site et l'API ont la même adresse : aucune requête entre domaines.
+  "assets": {
+    "directory": "dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "jasam-route", "database_id": "7f39c726-9871-450a-8092-0ff1e3a9959b", "migrations_dir": "worker/migrations" }
+  ],
+  // Audio : gardé dans D1 par défaut (500 Mo au plus dans l'offre gratuite, aucune carte bancaire).
+  // Pour plus de place, activer R2 (carte demandée), créer l'espace, puis retirer les « // » de la ligne suivante.
+  // L'audio déjà dans D1 reste lisible.
+  // "r2_buckets": [{ "binding": "AUDIO", "bucket_name": "jasam-route-audio" }],
+  "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  "triggers": { "crons": ["* * * * *"] },
+  "vars": {
+    "APP_URL": "https://jasam-route.abbasaliaboubakar.workers.dev",
+    // Identifiants Telegram (nombres) des administrateurs, séparés par des virgules. Le bot les donne sur /start.
+    "ADMIN_TELEGRAM_IDS": "7619296453"
+  }
+  // Secrets, jamais ici : npx wrangler secret put TELEGRAM_BOT_TOKEN, puis TELEGRAM_WEBHOOK_SECRET.
+}

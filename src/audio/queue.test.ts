@@ -260,6 +260,39 @@ describe("stockage absent ou en panne : la file reste en mémoire", () => {
     await expectComplete();
   });
 
+  it("I1 : un segment resté en mémoire reprend sa place dans la chaîne après un arrêt brutal", async () => {
+    await queue.createPendingSos(newSos("s1"));
+    const put = IDBObjectStore.prototype.put;
+    const [a, b, c] = ["a", "b", "c"].map((t, idx) => ({ ...segment(t, idx), idx }));
+    await queue.enqueueSegments("s1", [a]);
+    const broken = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (this: IDBObjectStore, ...args) {
+      if (this.transaction.db.name === "jasam-queue-chunks") throw new DOMException("plein", "QuotaExceededError");
+      return put.apply(this, args);
+    });
+    await queue.enqueueSegments("s1", [b]);
+    broken.mockRestore();
+    await queue.enqueueSegments("s1", [c]);
+    const before = (await queue.listPendingChunks("s1")).map((x) => x.sha256);
+    reloadApp();
+    queue = await load();
+    expect((await queue.listPendingChunks("s1")).map((x) => x.seq)).toEqual([0, 2]);
+    await queue.enqueueSegments("s1", [a, b, c]);
+    await queue.enqueueSegments("s1", [b]);
+    const chunks = await queue.listPendingChunks("s1");
+    expect(chunks.map((x) => x.sha256)).toEqual(before);
+    expect(verifyChain(chunks)).toEqual([]);
+
+    // Le SOS n'est retiré qu'une fois ce segment envoyé.
+    await queue.patchSos("s1", { synced: true, liveEnded: true, liveEndSynced: true });
+    await queue.removeChunk(chunks[0]);
+    await queue.removeChunk(chunks[2]);
+    await queue.removeSosIfDone("s1");
+    expect(await queue.getPendingSos("s1")).toMatchObject({ unsaved: [{ seq: 1 }] });
+    await queue.removeChunk(chunks[1]);
+    await queue.removeSosIfDone("s1");
+    expect(await queue.getPendingSos("s1")).toBeUndefined();
+  });
+
   it("lectures impossibles après la création", async () => {
     await queue.createPendingSos(newSos("s1"));
     vi.spyOn(IDBDatabase.prototype, "transaction").mockImplementation(() => {

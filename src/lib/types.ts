@@ -1,5 +1,29 @@
-import type { GeoPoint, Timestamp } from "firebase/firestore";
 import type { AuthorityKey, Domaine } from "@/legal/authorities";
+
+/** Date posée par le serveur. */
+export interface Timestamp {
+  toMillis(): number;
+  toDate(): Date;
+}
+
+export interface GeoPoint {
+  latitude: number;
+  longitude: number;
+}
+
+const DATE_KEY = /At$/;
+/** Champs où `null` a un sens ; ailleurs, `null` veut dire « absent ». */
+const NULLABLE = new Set(["authority", "lawyerId", "position", "prevSha256"]);
+
+/** Réponse JSON du serveur : les dates arrivent en millisecondes. */
+export function toStamps<T>(raw: object): T {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === null && !NULLABLE.has(key)) continue;
+    out[key] = DATE_KEY.test(key) && typeof value === "number" ? { toMillis: () => value, toDate: () => new Date(value) } : value;
+  }
+  return out as T;
+}
 
 export type Role = "driver" | "lawyer" | "admin";
 
@@ -28,10 +52,8 @@ export interface UserProfile {
   ville?: string;
   /** Copie de la ville confirmée par le conducteur. */
   villeConfirmee?: string;
-  role?: Role;
   consentAt?: Timestamp;
   updatedAt?: Timestamp;
-  claimsUpdatedAt?: Timestamp;
 }
 
 export interface LawyerProfile {
@@ -43,9 +65,6 @@ export interface LawyerProfile {
   disponible: boolean;
   createdAt?: Timestamp;
   verifiedAt?: Timestamp;
-  telegramLinkCode?: string;
-  telegramChatId?: string;
-  telegramLinkedAt?: Timestamp;
 }
 
 export type SosStatus = "open" | "taken" | "closed";
@@ -74,13 +93,12 @@ export interface SosAlert {
   openedAt?: Timestamp;
   closedAt?: Timestamp;
   liveEndedAt?: Timestamp;
-  notes?: string;
   /** Écrits par le serveur à la remise à disposition. */
   excludedLawyerIds?: string[];
   lastDriverReleaseAt?: Timestamp;
 }
 
-/** Fiche publique d'un SOS libre (`sos_board`) : aucune donnée personnelle. */
+/** Fiche publique d'un SOS libre : aucune donnée personnelle. */
 export interface BoardSos {
   id: string;
   ville: string;

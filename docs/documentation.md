@@ -1,6 +1,6 @@
 # Documentation de JASAM-ROUTE
 
-Mise à jour : 2026-12-27. Éditeur : JASAMTECH.
+Mise à jour : 2026-12-28. Éditeur : JASAMTECH.
 
 Ce document explique à quoi sert l'application, comment l'utiliser selon son rôle, comment elle fonctionne et comment l'installer, la tester et la mettre en ligne.
 
@@ -38,8 +38,8 @@ JASAM-ROUTE aide les conducteurs au Cameroun pendant un contrôle routier. C'est
 | Rôle | Ce qu'il fait | Compte |
 |---|---|---|
 | Conducteur | Vérifie, enregistre, lance un SOS | Facultatif, même pour un SOS |
-| Avocat | Reçoit les alertes, prend un dossier, écoute l'audio, rappelle | E-mail, puis validation par JASAMTECH |
-| Administrateur | Gère les infractions et les avocats | E-mail inscrit dans la configuration du serveur |
+| Avocat | Reçoit les alertes, prend un dossier, écoute l'audio, rappelle | Telegram, puis validation par JASAMTECH |
+| Administrateur | Gère les infractions et les avocats | Telegram, identifiant inscrit dans la configuration du serveur |
 
 ---
 
@@ -95,11 +95,12 @@ Sans action de votre part, cet audio n'est plus utilisable après **24 heures**.
 
 ### S'inscrire
 
-1. Connectez-vous avec votre e-mail : un lien de connexion vous est envoyé, sans mot de passe.
+1. Page **Connexion** : ouvrez le bot Telegram et appuyez sur « Démarrer ». Il envoie un code, valable 10 minutes et une seule fois. Saisissez-le dans l'application.
 2. Dans **Profil**, remplissez la demande d'avocat : nom, numéro, ville, barreau.
 3. Attendez la validation de JASAMTECH.
-4. Reliez votre compte **Telegram** depuis le profil, dans une conversation privée avec le bot. Le code n'est valable que 15 minutes. Sans Telegram, vous ne recevez pas les alertes.
-5. Activez votre disponibilité.
+4. Activez votre disponibilité. Les alertes arrivent dans la même conversation Telegram : ne bloquez pas le bot.
+
+Ne donnez jamais ce code : il ouvre votre compte.
 
 ### Qui reçoit une alerte ?
 
@@ -129,10 +130,10 @@ L'équipe JASAMTECH est prévenue quand un avocat a 3 dossiers pris et non ouver
 
 ### Devenir administrateur
 
-1. Votre e-mail doit figurer dans le paramètre serveur `ADMIN_EMAILS`.
-2. Connectez-vous avec cet e-mail, ouvrez `/profil#admin`, puis « Activer l'accès admin ».
+1. Écrivez `/start` au bot : il donne votre identifiant Telegram, un nombre. Il doit figurer dans `ADMIN_TELEGRAM_IDS` (`docs/deploiement.md`).
+2. Connectez-vous, ouvrez `/profil#admin`, puis « Activer l'accès admin ».
 
-Protégez cette boîte e-mail par une double authentification : qui y accède peut devenir administrateur.
+Protégez ce compte Telegram par une validation en deux étapes : qui y accède devient administrateur. Retirer le nombre de `ADMIN_TELEGRAM_IDS` et redéployer coupe l'accès.
 
 ### Gérer les infractions
 
@@ -152,7 +153,7 @@ La base de départ contient **16 fiches, dont aucune n'est validée**.
 - Un administrateur peut remettre un dossier à disposition ou clore un faux SOS, depuis la page du dossier.
 - Il n'écoute l'audio que s'il prend lui-même le dossier.
 - Il ne peut pas lire les profils des conducteurs.
-- Si un chat Telegram d'équipe est configuré, il est prévenu quand aucun avocat n'est joint, quand des dossiers restent sans réponse et à partir de 20 SOS en une heure. Aucun seuil ne bloque un SOS.
+- Les administrateurs sont prévenus sur Telegram quand aucun avocat n'est joint, quand des dossiers restent sans réponse et à partir de 20 SOS en une heure. Aucun seuil ne bloque un SOS.
 
 ---
 
@@ -162,13 +163,12 @@ La base de départ contient **16 fiches, dont aucune n'est validée**.
 
 ```mermaid
 flowchart LR
-  C[Téléphone du conducteur] -->|SOS, position| F[(Firestore)]
-  C -->|audio| S[(Cloud Storage)]
-  F --> N[Fonctions serveur]
-  N -->|alerte| T[Telegram]
+  C[Téléphone du conducteur] -->|SOS, position, audio| W[Worker Cloudflare]
+  W --> D[(Base D1)]
+  W -->|alerte| T[Bot Telegram]
   T --> A[Avocat]
-  A -->|prend le dossier| F
-  S -->|audio| A
+  A -->|prend le dossier, écoute| W
+  W -->|suivi en direct| C
 ```
 
 | Élément | Technologie |
@@ -177,12 +177,13 @@ flowchart LR
 | Hors ligne et installation | `vite-plugin-pwa` |
 | Recherche | Fuse.js, base d'infractions embarquée |
 | Stockage sur le téléphone | IndexedDB (audio), `localStorage` (numéro et ville) |
-| Serveur | Firebase : Auth, Firestore, Cloud Storage, Cloud Functions |
-| Alertes | Bot Telegram |
+| Serveur et hébergement | Cloudflare Workers, validation des entrées avec Zod |
+| Données et audio | Cloudflare D1 ; R2 facultatif pour l'audio |
+| Suivi en direct | Durable Object (WebSocket) ; relecture toutes les 20 secondes s'il est coupé |
+| Alertes et connexion | Bot Telegram |
 | Carte | Leaflet et OpenStreetMap |
-| Hébergement | Cloudflare Pages |
 
-`CLAUDE.md` décrit encore Next.js. L'architecture validée conserve Vite (ADR-001 dans `docs/architecture.md`).
+`CLAUDE.md` décrit encore Next.js. Les choix réels sont dans `docs/architecture.md` (ADR-001 et ADR-009).
 
 ### Organisation du code
 
@@ -193,9 +194,10 @@ flowchart LR
 | `src/legal/` | Infractions, compétences des agents, recherche |
 | `src/audio/` | Enregistreur, sauvegarde du contrôle, file d'envoi, empreintes |
 | `src/sos/` | Session de contrôle, SOS, envoi, états affichés |
-| `src/lib/` | Firebase, session, accès aux données, profil local |
-| `functions/src/` | Fonctions serveur |
-| `tests/rules/` | Tests des règles d'accès |
+| `src/lib/` | Requêtes au serveur, suivi en direct, compte, profil local |
+| `worker/src/` | Serveur |
+| `worker/migrations/` | Schéma de la base |
+| `worker/test/`, `tests/e2e/` | Tests du serveur et parcours complets |
 
 ### Pages
 
@@ -206,7 +208,7 @@ flowchart LR
 | `/vigilance` | Contrôle en cours | Tous |
 | `/sos/:id` | Suivi d'un SOS | Conducteur du SOS |
 | `/historique` | Contrôles et SOS | Tous |
-| `/connexion`, `/connexion/fin` | Connexion par e-mail | Tous |
+| `/connexion` | Connexion par code Telegram | Tous |
 | `/profil` | Profil, demande d'avocat, compte | Tous |
 | `/installer` | Aide à l'installation | Tous |
 | `/avocat`, `/avocat/dossier/:id` | Tableau et dossier | Avocat, admin |
@@ -218,33 +220,26 @@ flowchart LR
 2. Toutes les 5 secondes, le segment en cours est copié dans IndexedDB.
 3. Au SOS, les segments passent dans la file d'envoi. Chacun reçoit une empreinte SHA-256 et celle du segment précédent.
 4. Le SOS et la position partent séparément de l'audio, qui peut être plus long à envoyer.
-5. Un segment est supprimé du téléphone seulement quand le fichier et sa fiche sont confirmés par le serveur.
+5. Un segment est supprimé du téléphone seulement quand le serveur l'a confirmé.
+6. Si le stockage du téléphone est plein, la copie de secours est gardée jusqu'à l'envoi ; après une fermeture brutale, elle remet l'audio en file à la même place.
 
 **Ce que prouve l'empreinte** : toute modification de l'audio envoyé, ou de l'ordre des segments, est détectable. Elle ne prouve pas l'heure du téléphone ni la durée déclarée. La valeur juridique de l'enregistrement reste à confirmer par un juriste.
 
-### Fonctions serveur
+### Serveur
 
-Région : `europe-west1`.
+| Adresse | Rôle |
+|---|---|
+| `/api/sos/…` | Créer et suivre un SOS, envoyer et lire l'audio, prendre, rendre, clore, notes |
+| `/api/board` | Tableau des SOS ouverts, sans données personnelles |
+| `/api/me`, `/api/profile`, `/api/login`, `/api/logout`, `/api/account` | Compte |
+| `/api/lawyer` | Fiche de l'avocat |
+| `/api/admin/…` | Avocats, infractions, publication |
+| `/api/telegram` | Messages reçus par le bot, protégés par un secret |
+| `/api/live` | Suivi en direct : signale seulement « quelque chose a changé » |
 
-| Fonction | Déclenchement | Rôle |
-|---|---|---|
-| `sosNotify` | Création d'un SOS | Alerte la ville, puis tout le pays |
-| `sosRealert` | SOS remis à disposition | Relance l'alerte sans les avocats écartés |
-| `sosBoardSync` | Modification d'un SOS | Tient le tableau sans données personnelles |
-| `sosWatch` | Toutes les 5 minutes | Dossiers sans réponse, afflux de SOS |
-| `lawyerRetired` | Modification d'une fiche avocat | Libère les dossiers d'un avocat retiré |
-| `telegramWebhook` | Message reçu par le bot | Relie un compte Telegram |
-| `telegramCodeRegistry` | Modification d'une fiche avocat | Date les codes des anciennes versions |
-| `createTelegramLink`, `unlinkTelegram` | Avocat | Relie ou délie Telegram |
-| `releaseSos` | Conducteur, avocat assigné ou admin | Remet un dossier à disposition |
-| `closeFalseSos` | Admin | Clôt un faux SOS |
-| `rebuildSosBoard` | Admin | Recrée le tableau, une fois après le déploiement |
-| `verifyLawyer` | Admin | Valide ou retire un avocat |
-| `publishInfractions` | Admin | Publie la base d'infractions |
-| `claimAdmin` | E-mail autorisé | Active le rôle admin |
-| `deleteMyAccount` | Utilisateur connecté | Supprime le compte |
+Chaque minute, une tâche reprend les alertes interrompues et surveille les dossiers sans réponse et l'afflux de SOS.
 
-Les seuils réglables sont dans `functions/src/limits.ts` : 10 minutes entre deux demandes d'un autre avocat par le conducteur, 10 minutes avant qu'un dossier soit « sans réponse », 3 dossiers et 20 SOS par heure pour prévenir l'équipe.
+Les seuils réglables sont dans `worker/src/limits.ts` : 10 minutes entre deux demandes d'un autre avocat par le conducteur, 10 minutes avant qu'un dossier soit « sans réponse », 3 dossiers et 20 SOS par heure pour prévenir l'équipe. Une alerte contacte au plus 20 avocats, tirés au hasard parmi les disponibles (`worker/src/alerts.ts`), à cause des limites de l'offre gratuite.
 
 ---
 
@@ -254,19 +249,17 @@ Les seuils réglables sont dans `functions/src/limits.ts` : 10 minutes entre deu
 
 | Emplacement | Contenu |
 |---|---|
-| Téléphone | Numéro et ville, historique des contrôles, audio en cours ou en attente d'envoi |
-| `users` | Profil du conducteur |
-| `lawyers` | Fiche de l'avocat |
-| `sos_alerts` | SOS complets |
-| `sos_alerts/…/chunks` | Empreinte et description de chaque segment |
-| `sos_alerts/…/lawyer_notes` | Notes de l'avocat |
-| `sos_board` | Tableau des SOS ouverts, sans données personnelles |
-| `infractions`, `meta` | Base légale et version publiée |
-| `sos_audit`, `unopened_takes`, `telegram_link_codes`, `server_state` | Données internes du serveur, fermées aux applications |
-| Cloud Storage, `audio/` | Fichiers audio, privés |
-| Cloud Storage, `public/` | Base d'infractions publiée |
+| Téléphone | Jeton du compte, numéro et ville, historique des contrôles, audio en cours ou en attente d'envoi |
+| `users`, `sessions`, `login_codes` | Comptes ; les jetons et les codes n'y sont que sous forme d'empreinte |
+| `lawyers` | Fiches des avocats |
+| `sos`, `sos_excluded` | SOS, et avocats écartés de chacun |
+| `chunks` | Empreinte et description de chaque segment ; modification refusée par la base |
+| `audio_blobs`, ou R2 | Audio |
+| `notes` | Notes des avocats |
+| `infractions`, `kv` | Base légale, version publiée, état interne |
+| `audit` | Trace des prises, remises à disposition et retraits |
 
-### Qui voit quoi (règles prévues)
+### Qui voit quoi
 
 | Donnée | Conducteur | Avocat | Admin |
 |---|---|---|---|
@@ -275,7 +268,7 @@ Les seuils réglables sont dans `functions/src/limits.ts` : 10 minutes entre deu
 | Audio | Le sien | Dossier assigné | S'il prend le dossier |
 | Notes de l'avocat | Non | Les siennes | Non |
 
-**Les règles arrivent en deux étapes.** La version A est écrite ; elle garde l'application actuelle des avocats compatible. Avec elle, un avocat validé peut encore lire dans la base les données personnelles d'un SOS ouvert, et un admin peut s'attribuer un dossier en modifiant directement la base. La version B fermera ces deux accès. Elle est documentée dans `docs/securite.md` mais pas encore en place.
+Le serveur vérifie ces droits à chaque demande, avec le rôle relu dans la base : un avocat retiré perd l'accès aussitôt. Les données personnelles d'un SOS ouvert ne sont jamais envoyées aux avocats.
 
 ### Principes
 
@@ -294,75 +287,13 @@ Le nom, le numéro, la plaque, la position et le lien avec le compte sont retir�
 
 ## 7. Installation et développement
 
-**Prérequis** : Node.js 22 et, pour les émulateurs, Java. Le projet utilise `firebase-tools` 14, qui fonctionne ici avec Java 17 ; la version 15 demandera Java 21 ou plus.
-
-```bash
-npm install
-npm --prefix functions install
-cp .env.example .env.local     # à remplir
-npm run dev                    # http://localhost:5173
-```
-
-Sans configuration Firebase, la recherche et l'enregistrement local fonctionnent, mais pas le SOS.
-
-### Variables de l'application (`.env.local`)
-
-| Variable | Rôle |
-|---|---|
-| `VITE_FIREBASE_*` (6 variables) | Configuration web du projet Firebase |
-| `VITE_FUNCTIONS_REGION` | `europe-west1` |
-| `VITE_TELEGRAM_BOT_USERNAME` | Nom du bot, sans `@` |
-| `VITE_USE_EMULATORS` | `true` pour travailler avec les émulateurs |
-| `VITE_APPCHECK_SITE_KEY` | **À laisser vide** : App Check pourrait bloquer un SOS |
-
-Tout ce qui commence par `VITE_` est visible par le public. N'y mettez jamais un secret.
-
-### Commandes
-
-| Commande | Rôle |
-|---|---|
-| `npm run dev` | Serveur de développement |
-| `npm run typecheck` | Vérification des types |
-| `npm test` | Tests de l'application et des fonctions |
-| `npm run test:rules` | Tests des règles Firestore et Storage, avec émulateurs |
-| `npm run emulators` | Firebase en local (interface sur le port 4000) |
-| `npm run build` | Version de production dans `dist/` |
-| `npm run deploy:rules` | **Met en ligne** les règles et les index |
-| `npm run deploy:functions` | **Met en ligne** les fonctions |
+Voir le `README.md` : démarrage, commandes et essais. Tout ce qui commence par `VITE_` est visible par le public : n'y mettez jamais un secret.
 
 ---
 
 ## 8. Mise en ligne
 
-La procédure définitive sera écrite dans `docs/deploiement.md`. **Ne déployez pas avant la fin des tests et de la relecture.**
-
-### Préparer les services
-
-1. **Firebase** : plan Blaze (carte bancaire requise) avec une alerte de budget. Activez Firestore, Storage et, dans Authentication, le lien par e-mail et la connexion anonyme. Ajoutez le domaine du site aux domaines autorisés. N'activez pas App Check.
-2. **Telegram** : créez le bot avec @BotFather, puis enregistrez les secrets :
-
-   ```bash
-   npx firebase functions:secrets:set TELEGRAM_BOT_TOKEN
-   npx firebase functions:secrets:set TELEGRAM_WEBHOOK_SECRET
-   ```
-
-3. **Paramètres du serveur**, demandés au premier déploiement : `APP_URL`, `ADMIN_EMAILS`, `ADMIN_TELEGRAM_CHAT_ID` (facultatif, mais nécessaire aux alertes d'équipe).
-4. **Cloudflare Pages** : commande `npm run build`, dossier `dist`, variables `VITE_*`.
-
-`sosWatch` utilise aussi Cloud Scheduler. Vérifiez son tarif avant la mise en ligne.
-
-### Ordre à respecter
-
-1. Index, puis attendre qu'ils soient actifs.
-2. Règles A. Vérifier d'abord que chaque compte avocat a une fiche validée, sinon il perd son accès.
-3. Fonctions, puis webhook Telegram (commande dans le `README.md`).
-4. Lancer `rebuildSosBoard` une fois. Aucun bouton n'existe encore pour cela.
-5. Application des avocats ; vérifier que chacun a la nouvelle version.
-6. Application des conducteurs.
-7. Déplacer les anciennes notes, puis règles B.
-8. Essai complet d'un SOS, en ligne et hors ligne.
-
-Publier l'application des conducteurs avant les fonctions est dangereux : un SOS sans ville pourrait n'alerter personne. Si Cloudflare publie automatiquement la branche `main`, travaillez sur une autre branche jusque-là.
+La procédure complète est dans `docs/deploiement.md`.
 
 ---
 
@@ -370,18 +301,18 @@ Publier l'application des conducteurs avant les fonctions est dangereux : un SOS
 
 | Problème | À vérifier |
 |---|---|
-| « Serveur non configuré » | Variables `VITE_FIREBASE_*`, puis reconstruire l'application |
+| « Serveur non configuré » | `VITE_SERVER` ne doit pas valoir `off` ; reconstruire l'application |
 | Micro refusé | Autorisation du navigateur ; site en HTTPS |
 | L'enregistrement s'arrête | Écran verrouillé, appel entrant ou autre application utilisant le micro |
 | SOS en attente | Connexion ; laisser l'application ouverte |
-| Aucun avocat alerté | Avocats validés, disponibles et reliés à Telegram ; journaux de `sosNotify` |
-| Un avocat ne reçoit rien | Telegram relié, bot non bloqué, disponibilité activée |
+| Aucun avocat alerté | Avocats validés, et disponibles ; journaux du serveur |
+| Un avocat ne reçoit rien | Bot non bloqué, disponibilité activée |
 | « Je prends » refusé | Dossier déjà pris, fiche non validée, ou avocat écarté de ce SOS |
 | Le conducteur ne peut pas demander un autre avocat | Attendre 10 minutes entre deux demandes |
-| Tableau des SOS vide après déploiement | `rebuildSosBoard` lancé ; index actifs |
+| Le bot ne répond pas | Relancer `npm run setup:telegram` ; `APP_URL` exact dans `wrangler.jsonc` |
 | Nouvelle version non proposée | Contrôle en cours : la mise à jour attend sa fin |
 
-Les journaux des fonctions se lisent avec `npx firebase functions:log`.
+Les journaux du serveur se lisent avec `npx wrangler tail`.
 
 ---
 
@@ -389,15 +320,15 @@ Les journaux des fonctions se lisent avec `npx firebase functions:log`.
 
 ### Reste à faire avant un pilote
 
-| Sujet | État au 2026-12-27 |
+| Sujet | État au 2026-12-28 |
 |---|---|
 | Écran « audio récupéré » après une fermeture | Fait, à essayer sur de vrais téléphones |
 | Numéro ajouté ou corrigé après un SOS | Fait, à essayer hors ligne sur téléphone |
-| Bouton « Demander un autre avocat » pour le conducteur | Fait, essayé sur émulateurs |
-| Nouvelle liaison Telegram et suppression de compte | Faites, à essayer avec le vrai bot |
-| Règles B | Documentées, à mettre en place |
+| Bouton « Demander un autre avocat » pour le conducteur | Fait, essayé dans le simulateur |
+| Connexion et alertes par Telegram | Faites, à essayer avec le vrai bot |
+| Ancien SOS non terminé qui masque « Nouveau contrôle » | **Défaut critique ouvert**, décision D13 attendue |
 | Tests complets sur de vrais téléphones, dont un iPhone | À faire |
-| Relecture du code et procédure de déploiement | À faire |
+| Mise en ligne | À faire (`docs/deploiement.md`) |
 | Validation des 16 fiches d'infraction par un juriste | À faire |
 | Consentement, légalité de l'enregistrement, durées de conservation | Juriste à désigner |
 
@@ -421,8 +352,8 @@ Le suivi détaillé est dans `docs/avancement.md`.
 | Segment | Morceau d'audio de 30 secondes |
 | Empreinte (SHA-256) | Code calculé à partir d'un fichier ; il change si le fichier change |
 | Prise en charge | Moment où un avocat accepte un SOS |
-| Règles | Contrôle d'accès appliqué par Firebase à chaque lecture ou écriture |
-| Émulateur | Copie locale de Firebase, pour tester sans toucher aux vraies données |
+| Worker | Programme serveur exécuté par Cloudflare |
+| D1, R2 | Base de données et stockage de fichiers de Cloudflare |
 
 | Document | Contenu |
 |---|---|
@@ -432,4 +363,5 @@ Le suivi détaillé est dans `docs/avancement.md`.
 | `docs/direction-artistique.md` | Apparence et parcours |
 | `docs/architecture.md`, `docs/modele-donnees.md` | Conception technique |
 | `docs/securite.md` | Règles d'accès, risques, décisions |
+| `docs/deploiement.md` | Mise en ligne, surveillance, retour arrière |
 | `docs/avancement.md` | Suivi et décisions |

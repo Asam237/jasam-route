@@ -1,60 +1,59 @@
-import { doc, getDoc, GeoPoint, serverTimestamp, setDoc, Timestamp, updateDoc } from "firebase/firestore";
-import { getMetadata, ref, uploadBytes } from "firebase/storage";
-import { fb } from "@/lib/firebase";
+import { errorCode, request } from "@/lib/api";
 import { ensureUser } from "@/lib/session";
 import { reportError } from "@/lib/errors";
 import {
-  chunkDocId,
   confirmPosition,
   confirmSos,
   getPendingSos,
   isAppending,
   listPendingChunks,
   listPendingSos,
-  markChunkUploaded,
   patchSos,
   removeChunk,
   removeSosIfDone,
-  storagePathFor,
   type PendingChunk,
   type PendingSos,
 } from "@/audio/queue";
+import { extensionFor } from "@/audio/recorder";
 import { bindPhone, listPhones, readPhone, removePhone, rejectPhone } from "./phoneOutbox";
 
 export { processQueue as flushUploads };
 
 /*
  * Deux boucles indépendantes : les documents (SOS, position), une par SOS pour qu'aucun n'attende
- * un autre ; l'audio (fichiers, segments, fin du direct), un élément à la fois, SOS le plus récent d'abord.
+ * un autre ; l'audio (segments, fin du direct), un élément à la fois, SOS le plus récent d'abord.
  *
  * Aucune opération réseau n'est attendue sans limite. Une opération abandonnée peut aboutir plus tard :
  * rien n'est marqué envoyé sans acquittement, et la reprise reconnaît ce qui existe déjà.
  */
 const WRITE_TIMEOUT_MS = 20_000;
-const READ_TIMEOUT_MS = 15_000;
 const AUTH_TIMEOUT_MS = 20_000;
 /** Doublé à chaque nouvel essai d'un même fichier, pour les réseaux très lents. */
 const UPLOAD_TIMEOUT_MS = 60_000;
 const UPLOAD_TIMEOUT_MAX_MS = 240_000;
 
-const isDenied = (e: unknown) => {
-  const code = (e as { code?: string })?.code;
-  return code === "permission-denied" || code === "storage/unauthorized";
-};
-
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+/** Une attente trop longue coupe la requête : elle ne garde pas le réseau pour elle. */
+function withTimeout<T>(op: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+  const abort = new AbortController();
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(Object.assign(new Error("timeout"), { code: "timeout" })), ms);
-    p.then(
+    const t = setTimeout(() => {
+      abort.abort();
+      reject(Object.assign(new Error("timeout"), { code: "timeout" }));
+    }, ms);
+    op(abort.signal).then(
       (v) => (clearTimeout(t), resolve(v)),
       (e) => (clearTimeout(t), reject(e)),
     );
   });
 }
 
-const currentUser = () => withTimeout(ensureUser(), AUTH_TIMEOUT_MS);
+type SosPatch = { position: PendingSos["position"] } | { driverTelephone: string } | { liveEnded: true };
+const patchOnServer = (sosId: string, json: SosPatch) =>
+  withTimeout((signal) => request("PATCH", `sos/${sosId}`, { json, signal, timeoutMs: WRITE_TIMEOUT_MS }), WRITE_TIMEOUT_MS);
 
-/** Coupe aux longueurs de firestore.rules : un champ trop long ferait refuser tout le SOS. */
+const currentUser = () => withTimeout(ensureUser, AUTH_TIMEOUT_MS);
+
+/** Coupe aux longueurs admises par le serveur (worker/src/sos.ts). */
 function clip(value: string | undefined, max: number): string {
   return String(value ?? "")
     .slice(0, max)
@@ -63,97 +62,62 @@ function clip(value: string | undefined, max: number): string {
 
 const newestFirst = (list: PendingSos[]) => [...list].sort((a, b) => b.createdAtClient - a.createdAtClient);
 
-async function syncSosDoc(sos: PendingSos, uid: string) {
-  const { db } = fb();
-  const sosRef = doc(db, "sos_alerts", sos.sosId);
-  let onServer = sos.position;
+interface Created {
+  position: { latitude: number; longitude: number } | null;
+  positionAccuracy: number | null;
+}
+
+/** Rejouable : si une tentative précédente a abouti, le serveur rend le dossier existant. */
+async function syncSosDoc(sos: PendingSos): Promise<void> {
+  const { uid } = await currentUser();
   // Jamais attendu : la mémoire du téléphone ne retarde pas le SOS.
   if (!sos.uid) void patchSos(sos.sosId, { uid }).catch((e) => reportError(e, "upload queue"));
-  try {
-    await withTimeout(
-      setDoc(sosRef, {
-        driverId: uid,
-        driverNom: clip(sos.driverNom, 80),
-        driverTelephone: clip(sos.driverTelephone, 20),
-        plaque: clip(sos.plaque, 16),
-        ville: clip(sos.ville, 40),
-        authority: sos.authority,
-        status: "open",
-        lawyerId: null,
-        position: sos.position ? new GeoPoint(sos.position.lat, sos.position.lng) : null,
-        positionAccuracy: sos.position?.accuracy ?? null,
-        createdAt: serverTimestamp(),
-        clientCreatedAt: Timestamp.fromMillis(sos.createdAtClient),
-      }),
-      WRITE_TIMEOUT_MS,
-    );
-  } catch (err) {
-    // Une tentative précédente a peut-être déjà réussi : le document existe alors déjà.
-    if (!isDenied(err)) throw err;
-    const snap = await withTimeout(getDoc(sosRef), READ_TIMEOUT_MS);
-    if (!snap.exists() || snap.data().driverId !== uid || snap.metadata?.hasPendingWrites) throw err;
-    // Ce document-là ne contient pas forcément la position connue depuis.
-    const p = snap.data().position;
-    onServer = p ? { lat: p.latitude, lng: p.longitude, accuracy: snap.data().positionAccuracy } : null;
-  }
-  await confirmSos(sos.sosId, onServer, uid);
+  const json = {
+    driverNom: clip(sos.driverNom, 80),
+    driverTelephone: clip(sos.driverTelephone, 20),
+    plaque: clip(sos.plaque, 16),
+    ville: clip(sos.ville, 40),
+    authority: sos.authority,
+    position: sos.position,
+    clientCreatedAt: sos.createdAtClient,
+  };
+  const { position: p, positionAccuracy } = await withTimeout(
+    (signal) => request<Created>("PUT", `sos/${sos.sosId}`, { json, signal, timeoutMs: WRITE_TIMEOUT_MS }),
+    WRITE_TIMEOUT_MS,
+  );
+  // Le dossier déjà reçu ne contient pas forcément la position connue depuis.
+  await confirmSos(sos.sosId, p && { lat: p.latitude, lng: p.longitude, accuracy: positionAccuracy ?? 0 }, uid);
   void bindPhone(sos.sosId, uid);
 }
 
 const uploadAttempts = new Map<string, number>();
 
+/** Audio et fiche partent ensemble. Un segment déjà reçu est reconnu par le serveur à son empreinte. */
 async function uploadChunk(c: PendingChunk) {
-  const { db, storage } = fb();
-  const path = storagePathFor(c.sosId, c.seq, c.mimeType);
-  const fileRef = ref(storage, path);
-
-  if (!c.uploaded) {
-    const attempt = uploadAttempts.get(path) ?? 0;
-    uploadAttempts.set(path, attempt + 1);
-    try {
-      await withTimeout(
-        uploadBytes(fileRef, c.blob, {
-          contentType: c.mimeType.split(";")[0] || "audio/webm",
-          customMetadata: { sha256: c.sha256, seq: String(c.seq) },
-        }),
-        Math.min(UPLOAD_TIMEOUT_MS * 2 ** attempt, UPLOAD_TIMEOUT_MAX_MS),
-      );
-    } catch (err) {
-      if (!isDenied(err)) throw err;
-      const meta = await withTimeout(getMetadata(fileRef), READ_TIMEOUT_MS);
-      if (meta.customMetadata?.sha256 !== c.sha256) throw err;
-    }
-    uploadAttempts.delete(path);
-    await markChunkUploaded(c);
-  }
-
-  const chunkRef = doc(db, "sos_alerts", c.sosId, "chunks", chunkDocId(c.seq));
-  const data = {
-    seq: c.seq,
-    storagePath: path,
+  const path = `sos/${c.sosId}/chunks/${c.seq}`;
+  const attempt = uploadAttempts.get(path) ?? 0;
+  uploadAttempts.set(path, attempt + 1);
+  const meta = {
     sha256: c.sha256,
     prevSha256: c.prevSha256,
-    recordedAt: Timestamp.fromMillis(c.recordedAt),
-    uploadedAt: serverTimestamp(),
-    size: c.blob.size,
-    mimeType: c.mimeType,
+    recordedAt: Math.round(c.recordedAt),
     durationMs: Math.round(c.durationMs),
+    mimeType: c.mimeType || "audio/webm",
+    ext: extensionFor(c.mimeType),
+    ...(c.interruptedAfter ? { interruptedAfter: c.interruptedAfter } : {}),
   };
-  const write = (extra: { interruptedAfter?: "reload" }) =>
-    withTimeout(setDoc(chunkRef, { ...data, ...extra }), WRITE_TIMEOUT_MS);
-  try {
-    await write(c.interruptedAfter ? { interruptedAfter: c.interruptedAfter } : {});
-  } catch (err) {
-    if (!isDenied(err)) throw err;
-    const snap = await withTimeout(getDoc(chunkRef), READ_TIMEOUT_MS);
-    if (snap.exists()) {
-      if (snap.data().sha256 !== c.sha256 || snap.metadata?.hasPendingWrites) throw err;
-    } else {
-      // Règles pas encore à jour : elles refusent la mention. La preuve passe avant elle.
-      if (!c.interruptedAfter) throw err;
-      await write({});
-    }
-  }
+  const ms = Math.min(UPLOAD_TIMEOUT_MS * 2 ** attempt, UPLOAD_TIMEOUT_MAX_MS);
+  await withTimeout(
+    (signal) =>
+      request("PUT", path, {
+        body: c.blob,
+        headers: { "Content-Type": "application/octet-stream", "X-Segment": JSON.stringify(meta) },
+        signal,
+        timeoutMs: ms,
+      }),
+    ms,
+  );
+  uploadAttempts.delete(path);
   await removeChunk(c);
 }
 
@@ -206,8 +170,13 @@ async function sendSos(sosId: string) {
   if (!sos) return;
 
   if (!sos.synced) {
-    const user = await currentUser();
-    await syncSosDoc(sos, user.uid);
+    try {
+      await syncSosDoc(sos);
+    } catch (err) {
+      // Session fermée ailleurs : le SOS part aussitôt sous un nouveau compte.
+      if (errorCode(err) !== "unauthenticated") throw err;
+      await syncSosDoc(sos);
+    }
     void audioLoop.request(); // l'audio ne pouvait pas partir avant le document
   }
 
@@ -216,14 +185,7 @@ async function sendSos(sosId: string) {
   if (!sos) return;
   if (sos.synced && sos.position && !sos.positionSynced) {
     await currentUser();
-    const { db } = fb();
-    await withTimeout(
-      updateDoc(doc(db, "sos_alerts", sosId), {
-        position: new GeoPoint(sos.position.lat, sos.position.lng),
-        positionAccuracy: sos.position.accuracy,
-      }),
-      WRITE_TIMEOUT_MS,
-    );
+    await patchOnServer(sosId, { position: sos.position });
     await confirmPosition(sosId, sos.position);
   }
   await removeSosIfDone(sosId);
@@ -241,19 +203,13 @@ async function sendPhone(sosId: string) {
   const owner = sos?.uid ?? entry.uid;
   if (owner && owner !== user.uid) return;
 
-  const sosRef = doc(fb().db, "sos_alerts", sosId);
   try {
-    await withTimeout(updateDoc(sosRef, { driverTelephone: entry.telephone }), WRITE_TIMEOUT_MS);
+    await patchOnServer(sosId, { driverTelephone: entry.telephone });
   } catch (err) {
-    if (!isDenied(err) && (err as { code?: string })?.code !== "not-found") throw err;
+    const code = errorCode(err) ?? "";
+    if (!["failed-precondition", "permission-denied", "invalid-argument"].includes(code)) throw err;
     reportError(err, "upload queue");
-    let data: { status?: unknown } | undefined;
-    try {
-      data = (await withTimeout(getDoc(sosRef), READ_TIMEOUT_MS)).data();
-    } catch (e) {
-      if (!isDenied(e)) throw e;
-    }
-    await rejectPhone(entry, data?.status === "closed" ? "closed" : "refused");
+    await rejectPhone(entry, code === "failed-precondition" ? "closed" : "refused");
     return;
   }
   await removePhone(entry);
@@ -286,6 +242,7 @@ async function audioPass(): Promise<boolean> {
         !s.liveEndSynced &&
         !handled.has(s.sosId) &&
         !isAppending(s.sosId) &&
+        !s.unsaved?.length && // la copie de secours va encore rendre des segments
         !chunks.some((c) => c.sosId === s.sosId),
     );
     const next = list.map((s) => chunks.find((c) => c.sosId === s.sosId)).find((c) => c !== undefined);
@@ -295,8 +252,7 @@ async function audioPass(): Promise<boolean> {
     try {
       await currentUser();
       if (ending) {
-        const { db } = fb();
-        await withTimeout(updateDoc(doc(db, "sos_alerts", sosId), { liveEndedAt: serverTimestamp() }), WRITE_TIMEOUT_MS);
+        await patchOnServer(sosId, { liveEnded: true });
         await patchSos(sosId, { liveEndSynced: true });
         handled.add(sosId);
       } else if (next) {

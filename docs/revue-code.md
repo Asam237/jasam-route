@@ -1,5 +1,7 @@
 # Revue de code : JASAM-ROUTE (changements depuis 34347d5)
 
+> **Suivi du 2026-12-28, après le passage à Cloudflare** : I1, I2, I3 et m4 corrigés (I1 allait plus loin que décrit : même gardé en secours, l'audio était ignoré à la reprise ; test ajouté). `functions/` et les règles n'existent plus. **C1 reste ouvert (D13).** m1 (D14) et m7 (D15) attendent une décision. Le nouveau serveur n'a pas eu de relecture indépendante.
+
 Date : 2026-12-27. Les points déjà listés dans `docs/avancement.md` ne sont pas repris.
 
 **Verdict : refusé en l'état** (C1 et I1 à corriger avant tout pilote). Les règles et les fonctions n'appellent que des corrections limitées.
